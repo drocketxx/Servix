@@ -2,7 +2,7 @@
 import { ref, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { Icon } from '@iconify/vue'
-import { getStatus, setPassword, login } from '../api'
+import { getStatus, setPassword, login, isAuthenticated } from '../api'
 
 const router = useRouter()
 const isFirstRun = ref(false)
@@ -15,6 +15,10 @@ onMounted(async () => {
   try {
     const status = await getStatus()
     isFirstRun.value = !status.passwordSet
+    // A valid session cookie survives reloads — skip the login form.
+    if (status.passwordSet && (await isAuthenticated())) {
+      router.replace('/setup')
+    }
   } catch {
     /* ignore */
   }

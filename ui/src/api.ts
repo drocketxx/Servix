@@ -2,24 +2,98 @@ import axios from 'axios'
 
 const api = axios.create({
   baseURL: '/api',
+  // The admin session lives in an HttpOnly cookie (not readable by scripts),
+  // so every request must send cookies.
+  withCredentials: true,
 })
 
-let token: string | null = localStorage.getItem('servix_token')
-
-export function setToken(t: string | null) {
-  token = t
-  if (t) localStorage.setItem('servix_token', t)
-  else localStorage.removeItem('servix_token')
+// Legacy key from older builds that stored the JWT in localStorage. It is
+// removed on load so the token no longer sits where XSS could read it.
+const LEGACY_TOKEN_KEY = 'servix_token'
+try {
+  localStorage.removeItem(LEGACY_TOKEN_KEY)
+} catch {
+  /* storage unavailable */
 }
 
+// Session state is derived from the server (see `isAuthenticated`).
+let authenticated = false
+
+function setAuthenticated(value: boolean) {
+  authenticated = value
+}
+
+/** Kept for callers that gate views; reflects the in-memory session state. */
 export function getToken(): string | null {
-  return token
+  return authenticated ? 'cookie' : null
 }
 
-api.interceptors.request.use((config) => {
-  if (token) config.headers.Authorization = `Bearer ${token}`
+/**
+ * Ask the server whether the session cookie is still valid. Used on app start
+ * so a reload keeps the user signed in without blocking the initial render.
+ */
+export async function isAuthenticated(): Promise<boolean> {
+  try {
+    await api.get('/config')
+    authenticated = true
+    return true
+  } catch {
+    authenticated = false
+    return false
+  }
+}
+
+// --- CSRF (double-submit cookie) -------------------------------------------
+const CSRF_COOKIE = 'servix_csrf'
+const CSRF_HEADER = 'x-csrf-token'
+
+function readCsrfCookie(): string | null {
+  const match = document.cookie.match(new RegExp('(?:^|; )' + CSRF_COOKIE + '=([^;]*)'))
+  return match ? decodeURIComponent(match[1]) : null
+}
+
+const MUTATING = ['POST', 'PUT', 'PATCH', 'DELETE']
+
+/**
+ * The CSRF cookie is HttpOnly, so the double-submit token is fetched from the
+ * server (`GET /api/csrf`, which also sets the cookie) and cached in memory.
+ */
+let csrfToken: string | null = null
+
+async function ensureCsrfToken(): Promise<string | null> {
+  if (csrfToken) return csrfToken
+  try {
+    const { data } = await axios.get('/api/csrf', { withCredentials: true })
+    if (typeof data?.token === 'string' && data.token) csrfToken = data.token
+  } catch {
+    /* fall back to the cookie below */
+  }
+  return csrfToken ?? readCsrfCookie()
+}
+
+api.interceptors.request.use(async (config) => {
+  const method = (config.method ?? 'get').toUpperCase()
+  if (!MUTATING.includes(method)) return config
+  const csrf = (await ensureCsrfToken()) ?? readCsrfCookie()
+  if (csrf) config.headers[CSRF_HEADER] = csrf
   return config
 })
+
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    // Session expired / revoked → send the user back to the login screen.
+    if (error?.response?.status === 401) {
+      authenticated = false
+      const path = window.location.pathname
+      if (!path.endsWith('/login') && !path.endsWith('/setup')) {
+        const base = path.replace(/\/[^/]*$/, '/')
+        window.location.assign(`${base}login`)
+      }
+    }
+    return Promise.reject(error)
+  },
+)
 
 export interface StatusResponse {
   passwordSet: boolean
@@ -32,16 +106,23 @@ export async function getStatus(): Promise<StatusResponse> {
   return data
 }
 
-export async function setPassword(password: string): Promise<string> {
-  const { data } = await api.post('/set-password', { password })
-  setToken(data.token)
-  return data.token
+export async function setPassword(password: string): Promise<void> {
+  await api.post('/set-password', { password })
+  setAuthenticated(true)
 }
 
-export async function login(password: string): Promise<string> {
-  const { data } = await api.post('/login', { password })
-  setToken(data.token)
-  return data.token
+export async function login(password: string): Promise<void> {
+  await api.post('/login', { password })
+  setAuthenticated(true)
+}
+
+/** Clear the server-side session cookie. */
+export async function logout(): Promise<void> {
+  try {
+    await api.post('/logout')
+  } finally {
+    setAuthenticated(false)
+  }
 }
 
 export async function getConfig(): Promise<any> {
@@ -124,6 +205,8 @@ export interface ProvisionDomainPayload {
     automatic_https_rewrites?: 'on' | 'off'
   }
   ssl_email?: string
+  /** When set, Servix writes the DNS change at Porkbun (nameservers or A record). */
+  porkbun?: { enabled: boolean; domain: string }
 }
 
 export interface CloudflareProfile {
@@ -135,6 +218,45 @@ export interface CloudflareProfile {
 export async function connectCloudflare(apiToken: string): Promise<{ ok: boolean; profile: CloudflareProfile | null }> {
   const { data } = await api.post('/test-cloudflare-token', { api_token: apiToken })
   return data
+}
+
+// --- Porkbun (DNS provider) ---
+export interface PorkbunDomain {
+  domain: string
+  status: string
+  tld: string
+  /** When the domain joined the Porkbun account (newest first in the picker). */
+  addedDate?: string
+  createDate?: string
+  expireDate?: string
+  autoRenew?: number
+  apiAccess?: number
+}
+
+/** Verify a Porkbun key pair. Pass SECRET_MASK to reuse the stored value. */
+export async function testPorkbunKeys(
+  apiKey: string,
+  secretKey: string,
+): Promise<{ ok: boolean; domainCount: number }> {
+  const { data } = await api.post('/test-porkbun-keys', { api_key: apiKey, secret_key: secretKey })
+  return data
+}
+
+export async function listPorkbunDomains(): Promise<PorkbunDomain[]> {
+  const { data } = await api.get('/porkbun/domains')
+  return data.domains ?? []
+}
+
+/** DNS outcome reported by provision-domain (nameservers or A record). */
+export interface PorkbunDnsResult {
+  action?: 'nameservers' | 'a-record'
+  provider?: 'porkbun' | 'cloudflare'
+  nameservers?: string[]
+  changed?: boolean
+  ip?: string
+  recordId?: string
+  created?: boolean
+  error?: string
 }
 
 export async function provisionDomain(payload: ProvisionDomainPayload): Promise<any> {
@@ -613,10 +735,9 @@ export type StatusStreamEvent =
  */
 export function subscribeStatusStream(onEvent: (event: StatusStreamEvent) => void): () => void {
   const url = new URL('/api/status-stream', window.location.origin)
-  // SSE can't set an Authorization header, so pass the token as a query param.
-  if (token) url.searchParams.set('token', token)
-
-  const source = new EventSource(url.toString())
+  // EventSource sends the HttpOnly session cookie automatically — the token is
+  // never placed in the URL (where it would leak into logs and history).
+  const source = new EventSource(url.toString(), { withCredentials: true })
   source.onmessage = (message) => {
     try {
       const event = JSON.parse(message.data) as StatusStreamEvent

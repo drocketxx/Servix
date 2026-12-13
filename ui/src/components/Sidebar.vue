@@ -3,7 +3,7 @@ import { ref } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { Icon } from '@iconify/vue'
 import { useI18n } from 'vue-i18n'
-import { setToken } from '../api'
+import { logout as apiLogout } from '../api'
 
 defineProps<{
   active: 'domains' | 'general' | 'dashboard' | 'application' | 'deploy' | 'system'
@@ -13,10 +13,13 @@ const mobileOpen = ref(false)
 const { t } = useI18n()
 const router = useRouter()
 
-function logout() {
-  setToken(null)
+async function logout() {
   mobileOpen.value = false
-  router.push('/login')
+  try {
+    await apiLogout()
+  } finally {
+    router.push('/login')
+  }
 }
 </script>
 

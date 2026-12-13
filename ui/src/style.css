@@ -1,5 +1,22 @@
 @tailwind base;
 @tailwind components;
+
+/*
+ * Theme default for borders.
+ *
+ * Preflight sets `border-color: currentColor`, and `white` is themed to
+ * `--servix-fg` — so a bare `border` (or `border-t`, `border-b`, ...) without
+ * a colour renders a white line in dark mode. Setting the default here (after
+ * preflight, before utilities) means any `border-*` colour utility still wins.
+ */
+@layer base {
+  *,
+  ::before,
+  ::after {
+    border-color: var(--servix-border);
+  }
+}
+
 @tailwind utilities;
 
 /* Theme tokens — dark (default) */
@@ -57,6 +74,19 @@ body,
 }
 ::-webkit-scrollbar-thumb:hover {
   background: #475569;
+}
+
+/* Number inputs: the native spinner is white-on-white in dark mode, so hide it
+   and keep the field text-aligned like the other inputs. */
+input[type='number'] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+input[type='number']::-webkit-outer-spin-button,
+input[type='number']::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  appearance: none;
+  margin: 0;
 }
 
 /* Focus ring for accessibility */

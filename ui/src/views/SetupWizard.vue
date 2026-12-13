@@ -2,7 +2,7 @@
 import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Icon } from '@iconify/vue'
-import { getConfig, saveConfig, getToken, provisionDomain, deprovisionDomain, connectCloudflare, getCloudflareZoneStatus, getSslCertStatus, subscribeStatusStream, retryIssuance, listGithubAccounts, connectGithub, disconnectGithub, listApplications, getDeployStatus, generateWebhookSecret as generateWebhookSecretApi, getWebhookAddresses, listApiKeys, createApiKey, revokeApiKey, listAudit, exportConfig, importConfig, SECRET_MASK, type CloudflareProfile, type CloudflareZoneSsl, type CloudflareZoneStatus, type SslCertStatus, type WebhookAddresses, type ApiKeyInfo, type ApiKeyScope, type AuditEntry } from '../api'
+import { getConfig, saveConfig, getToken, provisionDomain, deprovisionDomain, connectCloudflare, getCloudflareZoneStatus, getSslCertStatus, subscribeStatusStream, retryIssuance, listGithubAccounts, connectGithub, disconnectGithub, listApplications, getDeployStatus, generateWebhookSecret as generateWebhookSecretApi, getWebhookAddresses, listApiKeys, createApiKey, revokeApiKey, listAudit, exportConfig, importConfig, testPorkbunKeys, listPorkbunDomains, SECRET_MASK, type CloudflareProfile, type CloudflareZoneSsl, type CloudflareZoneStatus, type SslCertStatus, type WebhookAddresses, type ApiKeyInfo, type ApiKeyScope, type AuditEntry, type PorkbunDomain, type PorkbunDnsResult } from '../api'
 import { useI18n } from 'vue-i18n'
 import { setLocale, type Locale } from '../i18n'
 import TopologyGraph from '../components/TopologyGraph.vue'
@@ -60,6 +60,59 @@ async function autoVerifyCloudflare() {
   // A masked token cannot be verified without exposing it — skip silently.
   if (!token || token === SECRET_MASK) return
   await testToken(true)
+}
+
+// --- Porkbun (DNS provider) ---
+const testingPorkbun = ref(false)
+const porkbunResult = ref<{ ok: boolean; message: string } | null>(null)
+const porkbunDomainCount = ref<number | null>(null)
+/** True when both credentials are stored (the UI only ever sees the mask). */
+const porkbunConnected = computed(
+  () =>
+    config.value?.porkbun?.api_key === SECRET_MASK &&
+    config.value?.porkbun?.secret_key === SECRET_MASK,
+)
+const porkbunHasInput = computed(
+  () =>
+    Boolean(config.value?.porkbun?.api_key && config.value?.porkbun?.api_key !== SECRET_MASK) &&
+    Boolean(config.value?.porkbun?.secret_key && config.value?.porkbun?.secret_key !== SECRET_MASK),
+)
+
+async function testPorkbun(silent = false) {
+  const apiKey = config.value?.porkbun?.api_key ?? ''
+  const secretKey = config.value?.porkbun?.secret_key ?? ''
+  if (!apiKey || !secretKey) {
+    if (!silent) porkbunResult.value = { ok: false, message: 'Paste your Porkbun API key and secret key first' }
+    return
+  }
+  if (!silent) {
+    testingPorkbun.value = true
+    porkbunResult.value = null
+  }
+  try {
+    const result = await testPorkbunKeys(apiKey, secretKey)
+    porkbunDomainCount.value = result.domainCount
+    porkbunResult.value = {
+      ok: true,
+      message: `Connected — ${result.domainCount} domain${result.domainCount === 1 ? '' : 's'}`,
+    }
+  } catch (e: any) {
+    porkbunDomainCount.value = null
+    porkbunResult.value = { ok: false, message: e?.response?.data?.error ?? 'Failed to verify Porkbun keys' }
+  } finally {
+    if (!silent) testingPorkbun.value = false
+  }
+}
+
+function disconnectPorkbun() {
+  config.value.porkbun = { api_key: '', secret_key: '' }
+  porkbunResult.value = null
+  porkbunDomainCount.value = null
+}
+
+async function autoVerifyPorkbun() {
+  if (!porkbunConnected.value) return
+  await testPorkbun(true)
 }
 
 // --- Appearance & language ---
@@ -576,7 +629,7 @@ function normalizePreset(raw: any): DomainPreset | null {
         ssl_email: typeof sub.ssl_email === 'string' ? sub.ssl_email : '',
         cloudflare: {
           proxy: sub.cloudflare?.proxy !== false,
-          ssl_mode: sub.cloudflare?.ssl_mode || 'flexible',
+          ssl_mode: 'flexible',
           automatic_https_rewrites: sub.cloudflare?.automatic_https_rewrites || 'on',
         },
         locations: subLocations,
@@ -591,7 +644,7 @@ function normalizePreset(raw: any): DomainPreset | null {
     ssl_email: typeof raw.ssl_email === 'string' ? raw.ssl_email : '',
     cloudflare: {
       proxy: raw.cloudflare?.proxy !== false,
-      ssl_mode: raw.cloudflare?.ssl_mode || 'flexible',
+      ssl_mode: 'flexible',
       automatic_https_rewrites: raw.cloudflare?.automatic_https_rewrites || 'on',
     },
     locations,
@@ -664,7 +717,7 @@ function saveCurrentAsPreset() {
     ssl_email: sib.server.ssl_email || '',
     cloudflare: {
       proxy: sib.server.cloudflare?.proxy !== false,
-      ssl_mode: sib.server.cloudflare?.ssl_mode || 'flexible',
+      ssl_mode: 'flexible',
       automatic_https_rewrites: sib.server.cloudflare?.automatic_https_rewrites || 'on',
     },
     locations: (sib.server.locations ?? [])
@@ -686,7 +739,7 @@ function saveCurrentAsPreset() {
       ssl_email: server.ssl_email || '',
       cloudflare: {
         proxy: server.cloudflare?.proxy !== false,
-        ssl_mode: server.cloudflare?.ssl_mode || 'flexible',
+        ssl_mode: 'flexible',
         automatic_https_rewrites: server.cloudflare?.automatic_https_rewrites || 'on',
       },
       locations,
@@ -805,15 +858,128 @@ const domainResult = reactive<{
   nameservers: string[]
   zoneCreated: boolean
   domain: string
+  /** Porkbun already pointed the nameservers at Cloudflare — nothing left to do. */
+  nameserversApplied: boolean
+  /** DNS outcome reported by the server (nameservers or A record). */
+  dns: PorkbunDnsResult | null
+  /** Non-fatal advisories from the DNS provider. */
+  warnings: string[]
 }>({
   nameservers: [],
   zoneCreated: false,
   domain: '',
+  nameserversApplied: false,
+  dns: null,
+  warnings: [],
 })
 
 // Pickers
 const folderPicker = reactive<{ open: boolean; targetLoc: any }>({ open: false, targetLoc: null })
 const portPicker = reactive<{ open: boolean; targetLoc: any }>({ open: false, targetLoc: null })
+
+// --- Porkbun domain picker ---
+const porkbunPicker = reactive<{
+  open: boolean
+  loading: boolean
+  error: string
+  domains: PorkbunDomain[]
+  search: string
+}>({
+  open: false,
+  loading: false,
+  error: '',
+  domains: [],
+  search: '',
+})
+
+/**
+ * Whole calendar days between today and `expireDate`.
+ *
+ * Porkbun returns `YYYY-MM-DD HH:MM:SS` in UTC. Comparing calendar dates (not
+ * raw milliseconds) means a domain that expires exactly one year from today
+ * shows 365, not 366 — the extra day came from the time-of-day component.
+ */
+function expiryDaysLeft(expireDate: string | undefined): number | null {
+  if (!expireDate) return null
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(expireDate.trim())
+  if (!match) return null
+  const target = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
+  const now = new Date()
+  const today = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())
+  return Math.round((target - today) / 86_400_000)
+}
+
+/**
+ * Colour for an expiry date: only the first domain in the list and any domain
+ * whose expiry date matches that first domain are green; everything else is
+ * muted.
+ */
+function expiryDateTone(domain: PorkbunDomain): string {
+  const list = porkbunPickerDomains.value
+  const first = list[0]
+  if (!first) return ''
+  const firstDate = (first.expireDate ?? '').slice(0, 10)
+  if (!firstDate) return ''
+  const date = (domain.expireDate ?? '').slice(0, 10)
+  return date === firstDate ? 'text-emerald-400' : ''
+}
+
+const porkbunPickerDomains = computed<PorkbunDomain[]>(() => {
+  const q = porkbunPicker.search.trim().toLowerCase()
+  const list = q ? porkbunPicker.domains.filter((d) => d.domain.includes(q)) : [...porkbunPicker.domains]
+  // Newest first (by the date the domain joined the account), then by name.
+  const stamp = (d: PorkbunDomain) => d.addedDate || d.createDate || ''
+  return list.sort((a, b) => {
+    const byDate = stamp(b).localeCompare(stamp(a))
+    return byDate !== 0 ? byDate : a.domain.localeCompare(b.domain)
+  })
+})
+
+/** Root domains already configured in Servix (wildcards stripped). */
+function isDomainConfigured(domain: string): boolean {
+  const name = domain.trim().toLowerCase()
+  return (config.value.servers ?? []).some(
+    (s: any) => String(s?.server_name ?? '').trim().toLowerCase().replace(/^\*\./, '') === name,
+  )
+}
+
+async function openPorkbunPicker() {
+  if (!porkbunConnected.value) return
+  porkbunPicker.open = true
+  porkbunPicker.search = ''
+  await loadPorkbunDomains()
+}
+
+async function loadPorkbunDomains() {
+  porkbunPicker.loading = true
+  porkbunPicker.error = ''
+  try {
+    porkbunPicker.domains = await listPorkbunDomains()
+    if (porkbunDomainCount.value === null) porkbunDomainCount.value = porkbunPicker.domains.length
+  } catch (e: any) {
+    porkbunPicker.domains = []
+    porkbunPicker.error = e?.response?.data?.error ?? 'Failed to load domains from Porkbun'
+  } finally {
+    porkbunPicker.loading = false
+  }
+}
+
+function closePorkbunPicker() {
+  porkbunPicker.open = false
+}
+
+/**
+ * Fill the root-domain field with the chosen Porkbun domain. The picker is
+ * opened from inside the Add Root Domain modal, so keep that modal open (and
+ * only open it when the picker was launched without one).
+ */
+function usePorkbunDomain(domain: string) {
+  porkbunPicker.open = false
+  if (!domainModal.open) {
+    openAddDomain()
+  }
+  domainInput.root = domain
+}
 
 // Remove-domain confirmation modal
 const removeModal = reactive<{
@@ -886,6 +1052,8 @@ function applyRouteTab() {
 
 onMounted(async () => {
   window.addEventListener('keydown', onGlobalKeydown)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  startAutoRefresh()
   applyRouteTab()
   if (!getToken()) {
     router.push('/login')
@@ -897,6 +1065,7 @@ onMounted(async () => {
     normalizeServers()
     savedSnapshot.value = JSON.stringify(config.value)
     void autoVerifyCloudflare()
+    void autoVerifyPorkbun()
     void loadGithubAccounts()
     void loadWebhookAddresses()
     void loadDeployApps()
@@ -949,8 +1118,41 @@ async function refreshStatusesOnReload() {
   }
 }
 
+// --- Auto-refresh domain statuses -------------------------------------------
+// Cloudflare zone status / certificate state can change outside Servix (e.g.
+// the zone becomes Active after nameservers propagate). Poll every 30s while
+// the Domains tab is open, silently (no spinner, no flicker).
+const AUTO_REFRESH_MS = 30_000
+let autoRefreshTimer: ReturnType<typeof setInterval> | null = null
+
+function refreshStatusesSilently() {
+  if (activeTab.value !== 'domains' || document.hidden) return
+  for (const server of config.value.servers ?? []) {
+    if (server?.cloudflare?.enabled) void loadZoneStatus(server, true)
+    else if (server?.ssl_mode === 'letsencrypt' || server?.ssl) void loadCertStatus(server, true)
+  }
+}
+
+function startAutoRefresh() {
+  if (autoRefreshTimer) return
+  autoRefreshTimer = setInterval(refreshStatusesSilently, AUTO_REFRESH_MS)
+}
+
+function stopAutoRefresh() {
+  if (autoRefreshTimer) clearInterval(autoRefreshTimer)
+  autoRefreshTimer = null
+}
+
+// Refresh immediately when the tab becomes visible again (e.g. after switching
+// back from another app) instead of waiting for the next tick.
+function onVisibilityChange() {
+  if (!document.hidden) refreshStatusesSilently()
+}
+
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeydown)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  stopAutoRefresh()
   if (statusStreamUnsubscribe) statusStreamUnsubscribe()
   statusStreamUnsubscribe = null
 })
@@ -976,6 +1178,7 @@ async function save() {
 
 function normalizeConfig() {
   config.value.cloudflare = config.value.cloudflare || { api_token: '' }
+  config.value.porkbun = config.value.porkbun || { api_key: '', secret_key: '' }
   config.value.dashboard = config.value.dashboard || { retention_hours: 24 }
   config.value.wizard = config.value.wizard || { path: '/c0nfig' }
   config.value.ssl_email = config.value.ssl_email || ''
@@ -1107,10 +1310,22 @@ const domainTree = computed<DomainTreeNode[]>(() => {
     group.children.sort((a, b) => a.label.localeCompare(b.label))
   }
 
-  // Root configured first, then groups that only have subdomains
+  // Newest first: a domain just added sits at the top of the list. The server
+  // index follows the order entries are appended to the config, so a higher
+  // index is a newer domain. Groups that only have subdomains stay below the
+  // roots.
+  const newestIndex = (group: DomainTreeNode): number => {
+    const indexes = [
+      group.rootServer?.index,
+      ...group.children.map((c) => c.index),
+      ...group.wildcards.map((w) => w.index),
+    ].filter((i): i is number => typeof i === 'number')
+    return indexes.length ? Math.max(...indexes) : -1
+  }
   const sorted = [...groups.values()].sort((a, b) => {
     if (Boolean(a.rootServer) !== Boolean(b.rootServer)) return a.rootServer ? -1 : 1
-    return a.root.localeCompare(b.root)
+    const byNewest = newestIndex(b) - newestIndex(a)
+    return byNewest !== 0 ? byNewest : a.root.localeCompare(b.root)
   })
 
   // Filter by the search box: keep a group when the root, a subdomain or a
@@ -1179,7 +1394,7 @@ function openAddSubdomain(server: any) {
   next.cloudflare = {
     ...(server?.cloudflare ?? {}),
     proxy: server?.cloudflare?.proxy ?? true,
-    ssl_mode: server?.cloudflare?.ssl_mode ?? 'flexible',
+    ssl_mode: 'flexible',
     automatic_https_rewrites: server?.cloudflare?.automatic_https_rewrites ?? 'on',
   }
   // Reuse the parent's first proxy target as a starting point when available
@@ -1388,6 +1603,10 @@ async function saveDomain() {
           automatic_https_rewrites: domainModal.server.cloudflare?.automatic_https_rewrites,
         },
         ssl_email: domainModal.server.ssl_email,
+        // Point the registrar's nameservers at Cloudflare when Porkbun is connected.
+        ...(porkbunConnected.value
+          ? { porkbun: { enabled: true, domain: domainModal.server.server_name.replace(/^\*\./, '') } }
+          : {}),
       })
       // Re-fetch config so the newly provisioned server is reflected
       config.value = await getConfig()
@@ -1403,6 +1622,10 @@ async function saveDomain() {
       domainResult.domain = domainModal.server.server_name.replace(/^\*\./, '')
       domainResult.nameservers = nameservers
       domainResult.zoneCreated = Boolean(result?.zone_created)
+      // Porkbun applied the nameservers for us — no manual step needed.
+      domainResult.nameserversApplied = result?.porkbun?.action === 'nameservers' && !result?.porkbun?.error
+      domainResult.dns = (result?.porkbun as PorkbunDnsResult | undefined) ?? null
+      domainResult.warnings = Array.isArray(result?.warnings) ? result.warnings : []
       void loadZoneStatus(domainModal.server)
     } catch (e: any) {
       domainModal.error = e?.response?.data?.error || e?.message || 'Failed to provision domain'
@@ -1419,6 +1642,29 @@ async function saveDomain() {
       // Cloudflare path, which persists via provisionDomain).
       await saveConfig(config.value)
       savedSnapshot.value = JSON.stringify(config.value)
+
+      // Let's Encrypt: place the A record where the domain's nameservers point
+      // (Porkbun, or Cloudflare in DNS-only mode) when Porkbun is connected.
+      if (porkbunConnected.value && (domainModal.server.ssl_mode === 'letsencrypt' || domainModal.server.ssl)) {
+        const host = domainModal.server.server_name.replace(/^\*\./, '')
+        try {
+          const result = await provisionDomain({
+            domain: domainModal.server.server_name,
+            listen: domainModal.server.listen,
+            locations: [],
+            ssl: true,
+            ssl_email: domainModal.server.ssl_email,
+            porkbun: { enabled: true, domain: host },
+          })
+          domainResult.domain = host
+          domainResult.dns = (result?.porkbun as PorkbunDnsResult | undefined) ?? null
+          domainResult.warnings = Array.isArray(result?.warnings) ? result.warnings : []
+        } catch (e: any) {
+          domainResult.domain = host
+          domainResult.warnings = [e?.response?.data?.error ?? e?.message ?? 'DNS update failed']
+        }
+      }
+
       // Show the issuance status immediately for Let's Encrypt domains
       if (domainModal.server.ssl_mode === 'letsencrypt' || domainModal.server.ssl) {
         void loadCertStatus(domainModal.server)
@@ -1446,6 +1692,9 @@ function dismissDomainResult() {
   domainResult.nameservers = []
   domainResult.zoneCreated = false
   domainResult.domain = ''
+  domainResult.nameserversApplied = false
+  domainResult.dns = null
+  domainResult.warnings = []
 }
 
 function removeServer(index: number) {
@@ -1629,7 +1878,7 @@ function friendlyZoneError(e: any): string {
   return message
 }
 
-async function loadZoneStatus(server: any) {
+async function loadZoneStatus(server: any, silent = false) {
   if (!server?.cloudflare?.enabled) return
   const domain = cleanDomain(server)
   if (!domain) return
@@ -1637,7 +1886,8 @@ async function loadZoneStatus(server: any) {
   const requestId = (zoneRequests.get(domain) ?? 0) + 1
   zoneRequests.set(domain, requestId)
   const entry = zoneEntry(domain)
-  entry.loading = true
+  // A background refresh must not flash the loading spinner or clear data.
+  if (!silent || !entry.data) entry.loading = true
   entry.error = null
 
   try {
@@ -1679,14 +1929,15 @@ function certEntry(domain: string): CertStatusEntry {
   return certStatus[domain]
 }
 
-async function loadCertStatus(server: any) {
+async function loadCertStatus(server: any, silent = false) {
   const domain = cleanDomain(server)
   if (!domain) return
 
   const requestId = (certRequests.get(domain) ?? 0) + 1
   certRequests.set(domain, requestId)
   const entry = certEntry(domain)
-  entry.loading = true
+  // Background refresh: keep showing the current data instead of a spinner.
+  if (!silent || !entry.data) entry.loading = true
   entry.error = null
 
   try {
@@ -1967,7 +2218,10 @@ watch(activeTab, (tab) => {
                 <p class="mt-1 text-xs text-muted">How long request logs are kept (default 24h).</p>
               </div>
               <div>
-                <label class="mb-1 block text-sm text-white/70">Cloudflare API Token (global)</label>
+                <label class="mb-1 flex items-center gap-2 text-sm text-white/70">
+                  <img src="/cloudflare.svg" alt="Cloudflare" class="h-4 w-4" />
+                  Cloudflare API Token (global)
+                </label>
 
                 <!-- A token is stored: never show the placeholder as an editable value -->
                 <div v-if="cloudflareTokenMasked && !cloudflareProfile" class="flex items-center gap-2">
@@ -2038,6 +2292,92 @@ watch(activeTab, (tab) => {
                 <p class="mt-1 text-xs text-muted">Default email used to request and renew Let's Encrypt certificates automatically.</p>
               </div>
             </div>
+          </div>
+
+          <!-- Porkbun (DNS provider) -->
+          <div class="rounded-xl border border-border/70 bg-bg/40 p-5">
+            <div class="mb-1 flex items-center gap-2">
+              <img src="/porkbun.svg" alt="Porkbun" class="h-5 w-5" />
+              <h2 class="text-lg font-semibold text-white">Porkbun (DNS provider)</h2>
+            </div>
+            <p class="mb-4 text-xs text-muted">
+              Connect your Porkbun account to pick domains from a list and let Servix write the
+              nameservers (Cloudflare) or A records (Let's Encrypt) for you.
+            </p>
+
+            <!-- Credentials stored: show a masked state with Replace / Remove -->
+            <div v-if="porkbunConnected && !porkbunHasInput" class="flex flex-wrap items-center gap-2">
+              <div class="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-emerald-400/30 bg-emerald-500/5 px-3 py-2 text-sm text-emerald-400">
+                <Icon icon="mdi:shield-lock-outline" class="h-4 w-4 shrink-0" />
+                <span class="min-w-0 flex-1 truncate">API key + secret saved (encrypted)</span>
+                <span v-if="porkbunDomainCount !== null" class="shrink-0 text-xs text-emerald-400/80">
+                  {{ porkbunDomainCount }} domain{{ porkbunDomainCount === 1 ? '' : 's' }}
+                </span>
+              </div>
+              <button
+                type="button"
+                @click="config.porkbun.api_key = ''; config.porkbun.secret_key = ''"
+                class="shrink-0 rounded-lg border border-border px-3 py-2 text-sm text-white/70 transition hover:border-cyan hover:text-cyan"
+              >
+                Replace
+              </button>
+              <button
+                type="button"
+                @click="disconnectPorkbun"
+                class="flex shrink-0 items-center gap-1.5 rounded-lg border border-red-400/40 px-3 py-2 text-sm text-red-400 transition hover:border-red-400 hover:bg-red-400/10"
+              >
+                <Icon icon="mdi:link-off" class="h-4 w-4" />
+                <span>Remove</span>
+              </button>
+            </div>
+
+            <!-- No credentials yet: paste both keys -->
+            <div v-else class="space-y-3">
+              <div>
+                <label class="mb-1 block text-sm text-white/70">API Key</label>
+                <input
+                  v-model="config.porkbun.api_key"
+                  type="password"
+                  placeholder="pk1_..."
+                  autocomplete="off"
+                  spellcheck="false"
+                  class="w-full rounded-lg border border-border bg-input px-3 py-2 font-mono text-sm text-white placeholder-white/50 focus:border-cyan focus:outline-none"
+                />
+              </div>
+              <div>
+                <label class="mb-1 block text-sm text-white/70">Secret Key</label>
+                <input
+                  v-model="config.porkbun.secret_key"
+                  type="password"
+                  placeholder="sk1_..."
+                  autocomplete="off"
+                  spellcheck="false"
+                  class="w-full rounded-lg border border-border bg-input px-3 py-2 font-mono text-sm text-white placeholder-white/50 focus:border-cyan focus:outline-none"
+                />
+              </div>
+              <button
+                type="button"
+                @click="testPorkbun()"
+                :disabled="testingPorkbun || !config.porkbun.api_key || !config.porkbun.secret_key"
+                class="flex items-center gap-1.5 rounded-lg border border-border px-3 py-2 text-sm text-white/70 transition hover:border-cyan hover:text-cyan disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Icon :icon="testingPorkbun ? 'mdi:loading' : 'mdi:connection'" class="h-4 w-4" :class="{ 'animate-spin': testingPorkbun }" />
+                <span>{{ testingPorkbun ? 'Connecting…' : 'Connect' }}</span>
+              </button>
+            </div>
+
+            <p v-if="porkbunResult" class="mt-2 flex items-start gap-1.5 text-xs" :class="porkbunResult.ok ? 'text-cyan' : 'text-red-400'">
+              <Icon :icon="porkbunResult.ok ? 'mdi:check-circle' : 'mdi:alert-circle'" class="mt-0.5 h-4 w-4 shrink-0" />
+              <span class="min-w-0 break-words">{{ porkbunResult.message }}</span>
+            </p>
+            <p v-else-if="porkbunConnected" class="mt-2 text-xs text-muted">
+              Click <span class="text-white/70">Replace</span> to paste new keys, or
+              <span class="text-white/70">Remove</span> to delete them.
+            </p>
+            <p v-else class="mt-2 text-xs text-muted">
+              Create keys at <span class="text-cyan">porkbun.com/account/api</span>. Enable API access
+              per domain. Keys are encrypted at rest.
+            </p>
           </div>
 
           <!-- API Keys -->
@@ -2180,7 +2520,10 @@ watch(activeTab, (tab) => {
 
           <!-- GitHub Accounts -->
           <div class="rounded-xl border border-border/70 bg-bg/40 p-5">
-            <h2 class="mb-1 text-lg font-semibold text-white">GitHub Accounts</h2>
+            <div class="mb-1 flex items-center gap-2">
+              <img src="/github.svg" alt="GitHub" class="h-5 w-5" />
+              <h2 class="text-lg font-semibold text-white">GitHub Accounts</h2>
+            </div>
             <p class="mb-4 text-xs text-muted">Connect GitHub accounts to deploy applications from your repositories.</p>
 
             <div class="mb-4 flex items-center gap-2">
@@ -2501,7 +2844,7 @@ watch(activeTab, (tab) => {
           <div
             v-for="group in domainTree"
             :key="group.root"
-            class="space-y-2 rounded-xl border border-border/60 bg-bg/40 p-3 sm:p-4"
+            class="space-y-2 rounded-xl border border-border/60 bg-input/60 p-3 sm:p-4"
           >
             <!-- Group header -->
             <div class="flex flex-wrap items-center gap-2">
@@ -2522,8 +2865,9 @@ watch(activeTab, (tab) => {
               </span>
               <span
                 v-if="groupSubdomainCount(group) > 0"
-                class="rounded-full bg-white/5 px-2 py-0.5 text-xs text-muted"
+                class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted"
               >
+                <Icon icon="mdi:subdirectory-arrow-right" class="h-3 w-3" />
                 {{ groupSubdomainCount(group) }} subdomain{{ groupSubdomainCount(group) === 1 ? '' : 's' }}
               </span>
               <span
@@ -2547,11 +2891,11 @@ watch(activeTab, (tab) => {
             <!-- Root card -->
             <div
               v-if="group.rootServer"
-              class="group rounded-xl border border-border/70 bg-bg/40 p-4 transition hover:border-border-light"
+              class="group rounded-xl border border-border bg-card p-4 shadow-card transition hover:border-border-light"
             >
               <div class="flex flex-wrap items-start justify-between gap-3">
                 <div class="flex min-w-0 items-center gap-3">
-                  <div class="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-bg text-lg font-bold text-cyan">
+                  <div class="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-cyan/20 bg-cyan/10 text-lg font-semibold text-cyan">
                     {{ (group.rootServer.server.server_name || '?').charAt(0).toUpperCase() }}
                   </div>
                   <div class="min-w-0">
@@ -2571,74 +2915,75 @@ watch(activeTab, (tab) => {
                         Root
                       </span>
                     </div>
-                    <div class="flex flex-wrap items-center gap-2 text-xs">
+                    <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                       <span class="text-muted">port {{ group.rootServer.server.listen }}</span>
-                      <span class="text-muted">|</span>
-                      <span class="flex items-center gap-1 text-white/60">
+                      <span class="select-none text-border-light" aria-hidden="true">·</span>
+                      <span class="flex items-center gap-1 text-muted">
                         <Icon :icon="serverTypeIcon(group.rootServer.server)" class="h-3.5 w-3.5" />
                         {{ serverTypeLabel(group.rootServer.server) }}
                       </span>
-                      <span class="text-muted">|</span>
+                      <span class="select-none text-border-light" aria-hidden="true">·</span>
                       <span :class="sslBadgeColor(group.rootServer.server.ssl_mode)" class="font-medium">{{ sslBadgeLabel(group.rootServer.server.ssl_mode) }}</span>
                     </div>
                   </div>
                 </div>
-                <div class="flex flex-wrap justify-end gap-2 opacity-70 transition group-hover:opacity-100 group-focus-within:opacity-100 max-sm:opacity-100">
-                  <button @click="openAddSubdomain(group.rootServer.server)" class="flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-sm text-white/70 transition hover:border-cyan hover:text-cyan" title="Add a subdomain under this domain">
-                    <Icon icon="mdi:subdirectory-arrow-right" class="h-4 w-4" />
+                <div class="flex flex-wrap items-center justify-end gap-1.5">
+                  <button @click="openAddSubdomain(group.rootServer.server)" class="flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-xs text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan" title="Add a subdomain under this domain">
+                    <Icon icon="mdi:subdirectory-arrow-right" class="h-3.5 w-3.5" />
                     Add subdomain
                   </button>
-                  <button @click="openEditDomain(group.rootServer.index)" class="flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-sm text-white/70 transition hover:border-cyan hover:text-cyan">
-                    <Icon icon="mdi:pencil-outline" class="h-4 w-4" />
+                  <button @click="openEditDomain(group.rootServer.index)" class="flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-xs text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan">
+                    <Icon icon="mdi:pencil-outline" class="h-3.5 w-3.5" />
                     Edit
                   </button>
-                  <button @click="removeServer(group.rootServer.index)" class="flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-sm text-red-400 transition hover:border-red-400 hover:text-red-300">
-                    <Icon icon="mdi:trash-can-outline" class="h-4 w-4" />
+                  <button @click="removeServer(group.rootServer.index)" class="flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-xs text-muted transition hover:border-red-400/50 hover:bg-red-500/10 hover:text-red-400">
+                    <Icon icon="mdi:trash-can-outline" class="h-3.5 w-3.5" />
                     Remove
                   </button>
                 </div>
               </div>
 
               <!-- Cloudflare zone status -->
-              <div v-if="group.rootServer.server.cloudflare?.enabled" class="mt-3 flex flex-wrap items-center gap-2 border-t border-border pt-3 text-xs">
+              <div v-if="group.rootServer.server.cloudflare?.enabled" class="mt-3 flex flex-wrap items-center gap-2 border-t border-border/60 pt-3 text-xs">
                 <span class="flex items-center gap-1 font-medium text-orange-400">
                   <Icon icon="mdi:cloud-outline" class="h-3.5 w-3.5" />
                   Cloudflare
                 </span>
 
                 <template v-if="zoneStatus[cleanDomain(group.rootServer.server)]?.loading">
-                  <span class="flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-muted">
-                    <Icon icon="mdi:loading" class="h-3.5 w-3.5 animate-spin" />
+                  <span class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
+                    <Icon icon="mdi:loading" class="h-3 w-3 animate-spin" />
                     Checking zone…
                   </span>
                 </template>
 
                 <template v-else-if="zoneStatus[cleanDomain(group.rootServer.server)]?.error">
-                  <span class="flex items-center gap-1 rounded-full bg-red-500/10 px-2 py-0.5 text-red-400" :title="zoneStatus[cleanDomain(group.rootServer.server)].error ?? ''">
-                    <Icon icon="mdi:alert-circle" class="h-3.5 w-3.5" />
+                  <span class="inline-flex items-center gap-1 rounded-full bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-400" :title="zoneStatus[cleanDomain(group.rootServer.server)].error ?? ''">
+                    <Icon icon="mdi:alert-circle" class="h-3 w-3" />
                     {{ zoneStatus[cleanDomain(group.rootServer.server)].error }}
                   </span>
                 </template>
 
                 <template v-else-if="zoneBadge(cleanDomain(group.rootServer.server))">
-                  <span :class="zoneBadge(cleanDomain(group.rootServer.server))!.cls" class="flex items-center gap-1 rounded-full px-2 py-0.5 font-medium">
-                    <Icon :icon="zoneBadge(cleanDomain(group.rootServer.server))!.icon" class="h-3.5 w-3.5" />
+                  <span :class="zoneBadge(cleanDomain(group.rootServer.server))!.cls" class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium">
+                    <Icon :icon="zoneBadge(cleanDomain(group.rootServer.server))!.icon" class="h-3 w-3" />
                     {{ zoneBadge(cleanDomain(group.rootServer.server))!.label }}
                   </span>
-                  <span v-if="zoneStatus[cleanDomain(group.rootServer.server)]?.data?.zone?.paused" class="flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 font-medium text-muted">
-                    <Icon icon="mdi:pause-circle-outline" class="h-3.5 w-3.5" />
+                  <span v-if="zoneStatus[cleanDomain(group.rootServer.server)]?.data?.zone?.paused" class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
+                    <Icon icon="mdi:pause-circle-outline" class="h-3 w-3" />
                     Paused
                   </span>
-                  <span v-if="zoneStatus[cleanDomain(group.rootServer.server)]?.data?.zone?.ssl_mode" class="rounded-full bg-white/5 px-2 py-0.5 text-white/60">
+                  <span v-if="zoneStatus[cleanDomain(group.rootServer.server)]?.data?.zone?.ssl_mode" class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
+                    <Icon icon="mdi:shield-lock-outline" class="h-3 w-3" />
                     SSL: {{ zoneStatus[cleanDomain(group.rootServer.server)]?.data?.zone?.ssl_mode }}
                   </span>
                   <span
                     v-if="sslCertBadge(cleanDomain(group.rootServer.server))"
                     :class="sslCertBadge(cleanDomain(group.rootServer.server))!.cls"
-                    class="flex items-center gap-1 rounded-full px-2 py-0.5 font-medium"
+                    class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
                     :title="sslCertBadge(cleanDomain(group.rootServer.server))!.title"
                   >
-                    <Icon :icon="sslCertBadge(cleanDomain(group.rootServer.server))!.icon" class="h-3.5 w-3.5" :class="{ 'animate-spin': sslCertBadge(cleanDomain(group.rootServer.server))!.spin }" />
+                    <Icon :icon="sslCertBadge(cleanDomain(group.rootServer.server))!.icon" class="h-3 w-3" :class="{ 'animate-spin': sslCertBadge(cleanDomain(group.rootServer.server))!.spin }" />
                     {{ sslCertBadge(cleanDomain(group.rootServer.server))!.label }}
                   </span>
                 </template>
@@ -2646,43 +2991,43 @@ watch(activeTab, (tab) => {
                 <button
                   @click="refreshZoneStatus(group.rootServer.server)"
                   :disabled="zoneStatus[cleanDomain(group.rootServer.server)]?.loading"
-                  class="ml-auto flex items-center gap-1 rounded-lg border border-border px-2 py-0.5 text-white/70 transition hover:border-cyan hover:text-cyan disabled:cursor-not-allowed disabled:opacity-50"
+                  class="ml-auto inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-[11px] font-medium text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan disabled:cursor-not-allowed disabled:opacity-50"
                   :title="zoneStatus[cleanDomain(group.rootServer.server)]?.error ? 'Retry' : 'Refresh zone status'"
                   aria-label="Refresh Cloudflare zone status"
                 >
-                  <Icon icon="mdi:refresh" class="h-3.5 w-3.5" :class="{ 'animate-spin': zoneStatus[cleanDomain(group.rootServer.server)]?.loading }" />
+                  <Icon icon="mdi:refresh" class="h-3 w-3" :class="{ 'animate-spin': zoneStatus[cleanDomain(group.rootServer.server)]?.loading }" />
                   {{ zoneStatus[cleanDomain(group.rootServer.server)]?.error ? 'Retry' : 'Refresh' }}
                 </button>
               </div>
 
               <!-- Let's Encrypt certificate status -->
-              <div v-if="group.rootServer.server.ssl_mode === 'letsencrypt'" class="mt-3 flex flex-wrap items-center gap-2 border-t border-border pt-3 text-xs">
+              <div v-if="group.rootServer.server.ssl_mode === 'letsencrypt'" class="mt-3 flex flex-wrap items-center gap-2 border-t border-border/60 pt-3 text-xs">
                 <span class="flex items-center gap-1 font-medium text-cyan">
                   <Icon icon="mdi:shield-check" class="h-3.5 w-3.5" />
                   Let's Encrypt
                 </span>
 
                 <template v-if="certStatus[cleanDomain(group.rootServer.server)]?.loading">
-                  <span class="flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-muted">
-                    <Icon icon="mdi:loading" class="h-3.5 w-3.5 animate-spin" />
+                  <span class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
+                    <Icon icon="mdi:loading" class="h-3 w-3 animate-spin" />
                     Checking certificate…
                   </span>
                 </template>
 
                 <template v-else-if="certStatus[cleanDomain(group.rootServer.server)]?.error">
-                  <span class="flex items-center gap-1 rounded-full bg-red-500/10 px-2 py-0.5 text-red-400" :title="certStatus[cleanDomain(group.rootServer.server)].error ?? ''">
-                    <Icon icon="mdi:alert-circle" class="h-3.5 w-3.5" />
+                  <span class="inline-flex items-center gap-1 rounded-full bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-400" :title="certStatus[cleanDomain(group.rootServer.server)].error ?? ''">
+                    <Icon icon="mdi:alert-circle" class="h-3 w-3" />
                     {{ certStatus[cleanDomain(group.rootServer.server)].error }}
                   </span>
                 </template>
 
                 <template v-else-if="certBadge(cleanDomain(group.rootServer.server))">
-                  <span :class="certBadge(cleanDomain(group.rootServer.server))!.cls" class="flex items-center gap-1 rounded-full px-2 py-0.5 font-medium" :title="certBadge(cleanDomain(group.rootServer.server))!.title">
-                    <Icon :icon="certBadge(cleanDomain(group.rootServer.server))!.icon" class="h-3.5 w-3.5" :class="{ 'animate-spin': certBadge(cleanDomain(group.rootServer.server))!.spin }" />
+                  <span :class="certBadge(cleanDomain(group.rootServer.server))!.cls" class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium" :title="certBadge(cleanDomain(group.rootServer.server))!.title">
+                    <Icon :icon="certBadge(cleanDomain(group.rootServer.server))!.icon" class="h-3 w-3" :class="{ 'animate-spin': certBadge(cleanDomain(group.rootServer.server))!.spin }" />
                     {{ certBadge(cleanDomain(group.rootServer.server))!.label }}
                   </span>
-                  <span v-if="certExpiryInfo(cleanDomain(group.rootServer.server))" :class="certExpiryInfo(cleanDomain(group.rootServer.server))!.cls" class="flex items-center gap-1 rounded-full px-2 py-0.5 font-medium">
-                    <Icon icon="mdi:clock-outline" class="h-3.5 w-3.5" />
+                  <span v-if="certExpiryInfo(cleanDomain(group.rootServer.server))" :class="certExpiryInfo(cleanDomain(group.rootServer.server))!.cls" class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium">
+                    <Icon icon="mdi:clock-outline" class="h-3 w-3" />
                     {{ certExpiryInfo(cleanDomain(group.rootServer.server))!.label }}
                   </span>
                 </template>
@@ -2690,21 +3035,21 @@ watch(activeTab, (tab) => {
                 <button
                   v-if="certStatus[cleanDomain(group.rootServer.server)]?.data?.issuance?.phase === 'error'"
                   @click="retryCert(group.rootServer.server)"
-                  class="flex items-center gap-1 rounded-lg border border-border px-2 py-0.5 text-white/70 transition hover:border-cyan hover:text-cyan"
+                  class="inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-[11px] font-medium text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan"
                   title="Retry the certificate request"
                 >
-                  <Icon icon="mdi:refresh" class="h-3.5 w-3.5" />
+                  <Icon icon="mdi:refresh" class="h-3 w-3" />
                   Retry
                 </button>
 
                 <button
                   @click="refreshCertStatus(group.rootServer.server)"
                   :disabled="certStatus[cleanDomain(group.rootServer.server)]?.loading"
-                  class="ml-auto flex items-center gap-1 rounded-lg border border-border px-2 py-0.5 text-white/70 transition hover:border-cyan hover:text-cyan disabled:cursor-not-allowed disabled:opacity-50"
+                  class="ml-auto inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-[11px] font-medium text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan disabled:cursor-not-allowed disabled:opacity-50"
                   :title="certStatus[cleanDomain(group.rootServer.server)]?.error ? 'Retry' : 'Refresh certificate status'"
                   aria-label="Refresh Let's Encrypt certificate status"
                 >
-                  <Icon icon="mdi:refresh" class="h-3.5 w-3.5" :class="{ 'animate-spin': certStatus[cleanDomain(group.rootServer.server)]?.loading }" />
+                  <Icon icon="mdi:refresh" class="h-3 w-3" :class="{ 'animate-spin': certStatus[cleanDomain(group.rootServer.server)]?.loading }" />
                   {{ certStatus[cleanDomain(group.rootServer.server)]?.error ? 'Retry' : 'Refresh' }}
                 </button>
               </div>
@@ -2724,11 +3069,11 @@ watch(activeTab, (tab) => {
               <div
                 v-for="child in group.children"
                 :key="child.index"
-                class="group rounded-xl border border-border/70 bg-bg/40 p-3 transition hover:border-border-light sm:p-4"
+                class="group rounded-xl border border-border bg-card p-3 transition hover:border-border-light sm:p-4"
               >
                 <div class="flex flex-wrap items-start justify-between gap-3">
                   <div class="flex min-w-0 items-center gap-3">
-                    <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-bg text-cyan">
+                    <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-cyan/20 bg-cyan/10 text-cyan">
                       <Icon icon="mdi:subdirectory-arrow-right" class="h-4 w-4" />
                     </div>
                     <div class="min-w-0">
@@ -2743,78 +3088,82 @@ watch(activeTab, (tab) => {
                           {{ child.label }}
                           <Icon icon="mdi:open-in-new" class="h-3.5 w-3.5 shrink-0 text-muted" />
                         </a>
-                        <span class="rounded-full bg-white/5 px-2 py-0.5 text-[11px] text-muted">subdomain</span>
+                        <span class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
+                          <Icon icon="mdi:subdirectory-arrow-right" class="h-3 w-3" />
+                          Subdomain
+                        </span>
                       </div>
-                      <div class="flex flex-wrap items-center gap-2 text-xs">
+                      <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                         <span class="break-all text-muted">{{ child.server.server_name }}</span>
-                        <span class="text-muted">|</span>
+                        <span class="select-none text-border-light" aria-hidden="true">·</span>
                         <span class="text-muted">port {{ child.server.listen }}</span>
-                        <span class="text-muted">|</span>
-                        <span class="flex items-center gap-1 text-white/60">
+                        <span class="select-none text-border-light" aria-hidden="true">·</span>
+                        <span class="flex items-center gap-1 text-muted">
                           <Icon :icon="serverTypeIcon(child.server)" class="h-3.5 w-3.5" />
                           {{ serverTypeLabel(child.server) }}
                         </span>
-                        <span class="text-muted">|</span>
+                        <span class="select-none text-border-light" aria-hidden="true">·</span>
                         <span :class="sslBadgeColor(child.server.ssl_mode)" class="font-medium">{{ sslBadgeLabel(child.server.ssl_mode) }}</span>
                       </div>
                     </div>
                   </div>
-                  <div class="flex flex-wrap justify-end gap-2 opacity-70 transition group-hover:opacity-100 group-focus-within:opacity-100 max-sm:opacity-100">
-                    <button @click="openAddSubdomain(child.server)" class="flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-sm text-white/70 transition hover:border-cyan hover:text-cyan" :title="`Add a subdomain under ${child.server.server_name}`">
-                      <Icon icon="mdi:subdirectory-arrow-right" class="h-4 w-4" />
+                  <div class="flex flex-wrap items-center justify-end gap-1.5">
+                    <button @click="openAddSubdomain(child.server)" class="flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-xs text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan" :title="`Add a subdomain under ${child.server.server_name}`">
+                      <Icon icon="mdi:subdirectory-arrow-right" class="h-3.5 w-3.5" />
                       Add subdomain
                     </button>
-                    <button @click="openEditDomain(child.index)" class="flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-sm text-white/70 transition hover:border-cyan hover:text-cyan">
-                      <Icon icon="mdi:pencil-outline" class="h-4 w-4" />
+                    <button @click="openEditDomain(child.index)" class="flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-xs text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan">
+                      <Icon icon="mdi:pencil-outline" class="h-3.5 w-3.5" />
                       Edit
                     </button>
-                    <button @click="removeServer(child.index)" class="flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-sm text-red-400 transition hover:border-red-400 hover:text-red-300">
-                      <Icon icon="mdi:trash-can-outline" class="h-4 w-4" />
+                    <button @click="removeServer(child.index)" class="flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-xs text-muted transition hover:border-red-400/50 hover:bg-red-500/10 hover:text-red-400">
+                      <Icon icon="mdi:trash-can-outline" class="h-3.5 w-3.5" />
                       Remove
                     </button>
                   </div>
                 </div>
 
                 <!-- Cloudflare zone status -->
-                <div v-if="child.server.cloudflare?.enabled" class="mt-3 flex flex-wrap items-center gap-2 border-t border-border pt-3 text-xs">
+                <div v-if="child.server.cloudflare?.enabled" class="mt-3 flex flex-wrap items-center gap-2 border-t border-border/60 pt-3 text-xs">
                   <span class="flex items-center gap-1 font-medium text-orange-400">
                     <Icon icon="mdi:cloud-outline" class="h-3.5 w-3.5" />
                     Cloudflare
                   </span>
 
                   <template v-if="zoneStatus[cleanDomain(child.server)]?.loading">
-                    <span class="flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-muted">
-                      <Icon icon="mdi:loading" class="h-3.5 w-3.5 animate-spin" />
+                    <span class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
+                      <Icon icon="mdi:loading" class="h-3 w-3 animate-spin" />
                       Checking zone…
                     </span>
                   </template>
 
                   <template v-else-if="zoneStatus[cleanDomain(child.server)]?.error">
-                    <span class="flex items-center gap-1 rounded-full bg-red-500/10 px-2 py-0.5 text-red-400" :title="zoneStatus[cleanDomain(child.server)].error ?? ''">
-                      <Icon icon="mdi:alert-circle" class="h-3.5 w-3.5" />
+                    <span class="inline-flex items-center gap-1 rounded-full bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-400" :title="zoneStatus[cleanDomain(child.server)].error ?? ''">
+                      <Icon icon="mdi:alert-circle" class="h-3 w-3" />
                       {{ zoneStatus[cleanDomain(child.server)].error }}
                     </span>
                   </template>
 
                   <template v-else-if="zoneBadge(cleanDomain(child.server))">
-                    <span :class="zoneBadge(cleanDomain(child.server))!.cls" class="flex items-center gap-1 rounded-full px-2 py-0.5 font-medium">
-                      <Icon :icon="zoneBadge(cleanDomain(child.server))!.icon" class="h-3.5 w-3.5" />
+                    <span :class="zoneBadge(cleanDomain(child.server))!.cls" class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium">
+                      <Icon :icon="zoneBadge(cleanDomain(child.server))!.icon" class="h-3 w-3" />
                       {{ zoneBadge(cleanDomain(child.server))!.label }}
                     </span>
-                    <span v-if="zoneStatus[cleanDomain(child.server)]?.data?.zone?.paused" class="flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 font-medium text-muted">
-                      <Icon icon="mdi:pause-circle-outline" class="h-3.5 w-3.5" />
+                    <span v-if="zoneStatus[cleanDomain(child.server)]?.data?.zone?.paused" class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
+                      <Icon icon="mdi:pause-circle-outline" class="h-3 w-3" />
                       Paused
                     </span>
-                    <span v-if="zoneStatus[cleanDomain(child.server)]?.data?.zone?.ssl_mode" class="rounded-full bg-white/5 px-2 py-0.5 text-white/60">
+                    <span v-if="zoneStatus[cleanDomain(child.server)]?.data?.zone?.ssl_mode" class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
+                      <Icon icon="mdi:shield-lock-outline" class="h-3 w-3" />
                       SSL: {{ zoneStatus[cleanDomain(child.server)]?.data?.zone?.ssl_mode }}
                     </span>
                     <span
                       v-if="sslCertBadge(cleanDomain(child.server))"
                       :class="sslCertBadge(cleanDomain(child.server))!.cls"
-                      class="flex items-center gap-1 rounded-full px-2 py-0.5 font-medium"
+                      class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
                       :title="sslCertBadge(cleanDomain(child.server))!.title"
                     >
-                      <Icon :icon="sslCertBadge(cleanDomain(child.server))!.icon" class="h-3.5 w-3.5" :class="{ 'animate-spin': sslCertBadge(cleanDomain(child.server))!.spin }" />
+                      <Icon :icon="sslCertBadge(cleanDomain(child.server))!.icon" class="h-3 w-3" :class="{ 'animate-spin': sslCertBadge(cleanDomain(child.server))!.spin }" />
                       {{ sslCertBadge(cleanDomain(child.server))!.label }}
                     </span>
                   </template>
@@ -2822,60 +3171,60 @@ watch(activeTab, (tab) => {
                   <button
                     @click="refreshZoneStatus(child.server)"
                     :disabled="zoneStatus[cleanDomain(child.server)]?.loading"
-                    class="ml-auto flex items-center gap-1 rounded-lg border border-border px-2 py-0.5 text-white/70 transition hover:border-cyan hover:text-cyan disabled:cursor-not-allowed disabled:opacity-50"
+                    class="ml-auto inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-[11px] font-medium text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan disabled:cursor-not-allowed disabled:opacity-50"
                     :title="zoneStatus[cleanDomain(child.server)]?.error ? 'Retry' : 'Refresh zone status'"
                     aria-label="Refresh Cloudflare zone status"
                   >
-                    <Icon icon="mdi:refresh" class="h-3.5 w-3.5" :class="{ 'animate-spin': zoneStatus[cleanDomain(child.server)]?.loading }" />
+                    <Icon icon="mdi:refresh" class="h-3 w-3" :class="{ 'animate-spin': zoneStatus[cleanDomain(child.server)]?.loading }" />
                     {{ zoneStatus[cleanDomain(child.server)]?.error ? 'Retry' : 'Refresh' }}
                   </button>
                 </div>
 
                 <!-- Let's Encrypt certificate status -->
-                <div v-if="child.server.ssl_mode === 'letsencrypt'" class="mt-3 flex flex-wrap items-center gap-2 border-t border-border pt-3 text-xs">
+                <div v-if="child.server.ssl_mode === 'letsencrypt'" class="mt-3 flex flex-wrap items-center gap-2 border-t border-border/60 pt-3 text-xs">
                   <span class="flex items-center gap-1 font-medium text-cyan">
                     <Icon icon="mdi:shield-check" class="h-3.5 w-3.5" />
                     Let's Encrypt
                   </span>
                   <template v-if="certStatus[cleanDomain(child.server)]?.loading">
-                    <span class="flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-muted">
-                      <Icon icon="mdi:loading" class="h-3.5 w-3.5 animate-spin" />
+                    <span class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
+                      <Icon icon="mdi:loading" class="h-3 w-3 animate-spin" />
                       Checking certificate…
                     </span>
                   </template>
                   <template v-else-if="certStatus[cleanDomain(child.server)]?.error">
-                    <span class="flex items-center gap-1 rounded-full bg-red-500/10 px-2 py-0.5 text-red-400" :title="certStatus[cleanDomain(child.server)].error ?? ''">
-                      <Icon icon="mdi:alert-circle" class="h-3.5 w-3.5" />
+                    <span class="inline-flex items-center gap-1 rounded-full bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-400" :title="certStatus[cleanDomain(child.server)].error ?? ''">
+                      <Icon icon="mdi:alert-circle" class="h-3 w-3" />
                       {{ certStatus[cleanDomain(child.server)].error }}
                     </span>
                   </template>
                   <template v-else-if="certBadge(cleanDomain(child.server))">
-                    <span :class="certBadge(cleanDomain(child.server))!.cls" class="flex items-center gap-1 rounded-full px-2 py-0.5 font-medium" :title="certBadge(cleanDomain(child.server))!.title">
-                      <Icon :icon="certBadge(cleanDomain(child.server))!.icon" class="h-3.5 w-3.5" :class="{ 'animate-spin': certBadge(cleanDomain(child.server))!.spin }" />
+                    <span :class="certBadge(cleanDomain(child.server))!.cls" class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium" :title="certBadge(cleanDomain(child.server))!.title">
+                      <Icon :icon="certBadge(cleanDomain(child.server))!.icon" class="h-3 w-3" :class="{ 'animate-spin': certBadge(cleanDomain(child.server))!.spin }" />
                       {{ certBadge(cleanDomain(child.server))!.label }}
                     </span>
-                    <span v-if="certExpiryInfo(cleanDomain(child.server))" :class="certExpiryInfo(cleanDomain(child.server))!.cls" class="flex items-center gap-1 rounded-full px-2 py-0.5 font-medium">
-                      <Icon icon="mdi:clock-outline" class="h-3.5 w-3.5" />
+                    <span v-if="certExpiryInfo(cleanDomain(child.server))" :class="certExpiryInfo(cleanDomain(child.server))!.cls" class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium">
+                      <Icon icon="mdi:clock-outline" class="h-3 w-3" />
                       {{ certExpiryInfo(cleanDomain(child.server))!.label }}
                     </span>
                   </template>
                   <button
                     v-if="certStatus[cleanDomain(child.server)]?.data?.issuance?.phase === 'error'"
                     @click="retryCert(child.server)"
-                    class="flex items-center gap-1 rounded-lg border border-border px-2 py-0.5 text-white/70 transition hover:border-cyan hover:text-cyan"
+                    class="inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-[11px] font-medium text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan"
                     title="Retry the certificate request"
                   >
-                    <Icon icon="mdi:refresh" class="h-3.5 w-3.5" />
+                    <Icon icon="mdi:refresh" class="h-3 w-3" />
                     Retry
                   </button>
                   <button
                     @click="refreshCertStatus(child.server)"
                     :disabled="certStatus[cleanDomain(child.server)]?.loading"
-                    class="ml-auto flex items-center gap-1 rounded-lg border border-border px-2 py-0.5 text-white/70 transition hover:border-cyan hover:text-cyan disabled:cursor-not-allowed disabled:opacity-50"
+                    class="ml-auto inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-[11px] font-medium text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan disabled:cursor-not-allowed disabled:opacity-50"
                     :title="certStatus[cleanDomain(child.server)]?.error ? 'Retry' : 'Refresh certificate status'"
                     aria-label="Refresh Let's Encrypt certificate status"
                   >
-                    <Icon icon="mdi:refresh" class="h-3.5 w-3.5" :class="{ 'animate-spin': certStatus[cleanDomain(child.server)]?.loading }" />
+                    <Icon icon="mdi:refresh" class="h-3 w-3" :class="{ 'animate-spin': certStatus[cleanDomain(child.server)]?.loading }" />
                     {{ certStatus[cleanDomain(child.server)]?.error ? 'Retry' : 'Refresh' }}
                   </button>
                 </div>
@@ -2888,11 +3237,11 @@ watch(activeTab, (tab) => {
               <div
                 v-for="wild in group.wildcards"
                 :key="wild.index"
-                class="group rounded-xl border border-border/70 bg-bg/40 p-3 transition hover:border-border-light sm:p-4"
+                class="group rounded-xl border border-border bg-card p-3 transition hover:border-border-light sm:p-4"
               >
                 <div class="flex flex-wrap items-start justify-between gap-3">
                   <div class="flex min-w-0 items-center gap-3">
-                    <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-bg text-violet-400">
+                    <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-violet-400/20 bg-violet-500/10 text-violet-400">
                       <Icon icon="mdi:asterisk" class="h-4 w-4" />
                     </div>
                     <div class="min-w-0">
@@ -2907,75 +3256,76 @@ watch(activeTab, (tab) => {
                           {{ wild.server.server_name }}
                           <Icon icon="mdi:open-in-new" class="h-3.5 w-3.5 shrink-0 text-muted" />
                         </a>
-                        <span class="flex items-center gap-1 rounded-full bg-violet-500/10 px-2 py-0.5 text-[11px] font-medium text-violet-400">
+                        <span class="inline-flex items-center gap-1 rounded-full bg-violet-500/10 px-2 py-0.5 text-[11px] font-medium text-violet-400">
                           <Icon icon="mdi:asterisk" class="h-3 w-3" />
                           Wildcard
                         </span>
                       </div>
-                      <div class="flex flex-wrap items-center gap-2 text-xs">
+                      <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                         <span class="text-muted">port {{ wild.server.listen }}</span>
-                        <span class="text-muted">|</span>
-                        <span class="flex items-center gap-1 text-white/60">
+                        <span class="select-none text-border-light" aria-hidden="true">·</span>
+                        <span class="flex items-center gap-1 text-muted">
                           <Icon :icon="serverTypeIcon(wild.server)" class="h-3.5 w-3.5" />
                           {{ serverTypeLabel(wild.server) }}
                         </span>
-                        <span class="text-muted">|</span>
+                        <span class="select-none text-border-light" aria-hidden="true">·</span>
                         <span :class="sslBadgeColor(wild.server.ssl_mode)" class="font-medium">{{ sslBadgeLabel(wild.server.ssl_mode) }}</span>
                       </div>
                     </div>
                   </div>
-                  <div class="flex flex-wrap justify-end gap-2 opacity-70 transition group-hover:opacity-100 group-focus-within:opacity-100 max-sm:opacity-100">
-                    <button @click="openEditDomain(wild.index)" class="flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-sm text-white/70 transition hover:border-cyan hover:text-cyan">
-                      <Icon icon="mdi:pencil-outline" class="h-4 w-4" />
+                  <div class="flex flex-wrap items-center justify-end gap-1.5">
+                    <button @click="openEditDomain(wild.index)" class="flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-xs text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan">
+                      <Icon icon="mdi:pencil-outline" class="h-3.5 w-3.5" />
                       Edit
                     </button>
-                    <button @click="removeServer(wild.index)" class="flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-sm text-red-400 transition hover:border-red-400 hover:text-red-300">
-                      <Icon icon="mdi:trash-can-outline" class="h-4 w-4" />
+                    <button @click="removeServer(wild.index)" class="flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-xs text-muted transition hover:border-red-400/50 hover:bg-red-500/10 hover:text-red-400">
+                      <Icon icon="mdi:trash-can-outline" class="h-3.5 w-3.5" />
                       Remove
                     </button>
                   </div>
                 </div>
 
                 <!-- Cloudflare zone status -->
-                <div v-if="wild.server.cloudflare?.enabled" class="mt-3 flex flex-wrap items-center gap-2 border-t border-border pt-3 text-xs">
+                <div v-if="wild.server.cloudflare?.enabled" class="mt-3 flex flex-wrap items-center gap-2 border-t border-border/60 pt-3 text-xs">
                   <span class="flex items-center gap-1 font-medium text-orange-400">
                     <Icon icon="mdi:cloud-outline" class="h-3.5 w-3.5" />
                     Cloudflare
                   </span>
 
                   <template v-if="zoneStatus[cleanDomain(wild.server)]?.loading">
-                    <span class="flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-muted">
-                      <Icon icon="mdi:loading" class="h-3.5 w-3.5 animate-spin" />
+                    <span class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
+                      <Icon icon="mdi:loading" class="h-3 w-3 animate-spin" />
                       Checking zone…
                     </span>
                   </template>
 
                   <template v-else-if="zoneStatus[cleanDomain(wild.server)]?.error">
-                    <span class="flex items-center gap-1 rounded-full bg-red-500/10 px-2 py-0.5 text-red-400" :title="zoneStatus[cleanDomain(wild.server)].error ?? ''">
-                      <Icon icon="mdi:alert-circle" class="h-3.5 w-3.5" />
+                    <span class="inline-flex items-center gap-1 rounded-full bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-400" :title="zoneStatus[cleanDomain(wild.server)].error ?? ''">
+                      <Icon icon="mdi:alert-circle" class="h-3 w-3" />
                       {{ zoneStatus[cleanDomain(wild.server)].error }}
                     </span>
                   </template>
 
                   <template v-else-if="zoneBadge(cleanDomain(wild.server))">
-                    <span :class="zoneBadge(cleanDomain(wild.server))!.cls" class="flex items-center gap-1 rounded-full px-2 py-0.5 font-medium">
-                      <Icon :icon="zoneBadge(cleanDomain(wild.server))!.icon" class="h-3.5 w-3.5" />
+                    <span :class="zoneBadge(cleanDomain(wild.server))!.cls" class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium">
+                      <Icon :icon="zoneBadge(cleanDomain(wild.server))!.icon" class="h-3 w-3" />
                       {{ zoneBadge(cleanDomain(wild.server))!.label }}
                     </span>
-                    <span v-if="zoneStatus[cleanDomain(wild.server)]?.data?.zone?.paused" class="flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 font-medium text-muted">
-                      <Icon icon="mdi:pause-circle-outline" class="h-3.5 w-3.5" />
+                    <span v-if="zoneStatus[cleanDomain(wild.server)]?.data?.zone?.paused" class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
+                      <Icon icon="mdi:pause-circle-outline" class="h-3 w-3" />
                       Paused
                     </span>
-                    <span v-if="zoneStatus[cleanDomain(wild.server)]?.data?.zone?.ssl_mode" class="rounded-full bg-white/5 px-2 py-0.5 text-white/60">
+                    <span v-if="zoneStatus[cleanDomain(wild.server)]?.data?.zone?.ssl_mode" class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
+                      <Icon icon="mdi:shield-lock-outline" class="h-3 w-3" />
                       SSL: {{ zoneStatus[cleanDomain(wild.server)]?.data?.zone?.ssl_mode }}
                     </span>
                     <span
                       v-if="sslCertBadge(cleanDomain(wild.server))"
                       :class="sslCertBadge(cleanDomain(wild.server))!.cls"
-                      class="flex items-center gap-1 rounded-full px-2 py-0.5 font-medium"
+                      class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
                       :title="sslCertBadge(cleanDomain(wild.server))!.title"
                     >
-                      <Icon :icon="sslCertBadge(cleanDomain(wild.server))!.icon" class="h-3.5 w-3.5" :class="{ 'animate-spin': sslCertBadge(cleanDomain(wild.server))!.spin }" />
+                      <Icon :icon="sslCertBadge(cleanDomain(wild.server))!.icon" class="h-3 w-3" :class="{ 'animate-spin': sslCertBadge(cleanDomain(wild.server))!.spin }" />
                       {{ sslCertBadge(cleanDomain(wild.server))!.label }}
                     </span>
                   </template>
@@ -2983,60 +3333,60 @@ watch(activeTab, (tab) => {
                   <button
                     @click="refreshZoneStatus(wild.server)"
                     :disabled="zoneStatus[cleanDomain(wild.server)]?.loading"
-                    class="ml-auto flex items-center gap-1 rounded-lg border border-border px-2 py-0.5 text-white/70 transition hover:border-cyan hover:text-cyan disabled:cursor-not-allowed disabled:opacity-50"
+                    class="ml-auto inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-[11px] font-medium text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan disabled:cursor-not-allowed disabled:opacity-50"
                     :title="zoneStatus[cleanDomain(wild.server)]?.error ? 'Retry' : 'Refresh zone status'"
                     aria-label="Refresh Cloudflare zone status"
                   >
-                    <Icon icon="mdi:refresh" class="h-3.5 w-3.5" :class="{ 'animate-spin': zoneStatus[cleanDomain(wild.server)]?.loading }" />
+                    <Icon icon="mdi:refresh" class="h-3 w-3" :class="{ 'animate-spin': zoneStatus[cleanDomain(wild.server)]?.loading }" />
                     {{ zoneStatus[cleanDomain(wild.server)]?.error ? 'Retry' : 'Refresh' }}
                   </button>
                 </div>
 
                 <!-- Let's Encrypt certificate status -->
-                <div v-if="wild.server.ssl_mode === 'letsencrypt'" class="mt-3 flex flex-wrap items-center gap-2 border-t border-border pt-3 text-xs">
+                <div v-if="wild.server.ssl_mode === 'letsencrypt'" class="mt-3 flex flex-wrap items-center gap-2 border-t border-border/60 pt-3 text-xs">
                   <span class="flex items-center gap-1 font-medium text-cyan">
                     <Icon icon="mdi:shield-check" class="h-3.5 w-3.5" />
                     Let's Encrypt
                   </span>
                   <template v-if="certStatus[cleanDomain(wild.server)]?.loading">
-                    <span class="flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-muted">
-                      <Icon icon="mdi:loading" class="h-3.5 w-3.5 animate-spin" />
+                    <span class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
+                      <Icon icon="mdi:loading" class="h-3 w-3 animate-spin" />
                       Checking certificate…
                     </span>
                   </template>
                   <template v-else-if="certStatus[cleanDomain(wild.server)]?.error">
-                    <span class="flex items-center gap-1 rounded-full bg-red-500/10 px-2 py-0.5 text-red-400" :title="certStatus[cleanDomain(wild.server)].error ?? ''">
-                      <Icon icon="mdi:alert-circle" class="h-3.5 w-3.5" />
+                    <span class="inline-flex items-center gap-1 rounded-full bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-400" :title="certStatus[cleanDomain(wild.server)].error ?? ''">
+                      <Icon icon="mdi:alert-circle" class="h-3 w-3" />
                       {{ certStatus[cleanDomain(wild.server)].error }}
                     </span>
                   </template>
                   <template v-else-if="certBadge(cleanDomain(wild.server))">
-                    <span :class="certBadge(cleanDomain(wild.server))!.cls" class="flex items-center gap-1 rounded-full px-2 py-0.5 font-medium" :title="certBadge(cleanDomain(wild.server))!.title">
-                      <Icon :icon="certBadge(cleanDomain(wild.server))!.icon" class="h-3.5 w-3.5" :class="{ 'animate-spin': certBadge(cleanDomain(wild.server))!.spin }" />
+                    <span :class="certBadge(cleanDomain(wild.server))!.cls" class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium" :title="certBadge(cleanDomain(wild.server))!.title">
+                      <Icon :icon="certBadge(cleanDomain(wild.server))!.icon" class="h-3 w-3" :class="{ 'animate-spin': certBadge(cleanDomain(wild.server))!.spin }" />
                       {{ certBadge(cleanDomain(wild.server))!.label }}
                     </span>
-                    <span v-if="certExpiryInfo(cleanDomain(wild.server))" :class="certExpiryInfo(cleanDomain(wild.server))!.cls" class="flex items-center gap-1 rounded-full px-2 py-0.5 font-medium">
-                      <Icon icon="mdi:clock-outline" class="h-3.5 w-3.5" />
+                    <span v-if="certExpiryInfo(cleanDomain(wild.server))" :class="certExpiryInfo(cleanDomain(wild.server))!.cls" class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium">
+                      <Icon icon="mdi:clock-outline" class="h-3 w-3" />
                       {{ certExpiryInfo(cleanDomain(wild.server))!.label }}
                     </span>
                   </template>
                   <button
                     v-if="certStatus[cleanDomain(wild.server)]?.data?.issuance?.phase === 'error'"
                     @click="retryCert(wild.server)"
-                    class="flex items-center gap-1 rounded-lg border border-border px-2 py-0.5 text-white/70 transition hover:border-cyan hover:text-cyan"
+                    class="inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-[11px] font-medium text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan"
                     title="Retry the certificate request"
                   >
-                    <Icon icon="mdi:refresh" class="h-3.5 w-3.5" />
+                    <Icon icon="mdi:refresh" class="h-3 w-3" />
                     Retry
                   </button>
                   <button
                     @click="refreshCertStatus(wild.server)"
                     :disabled="certStatus[cleanDomain(wild.server)]?.loading"
-                    class="ml-auto flex items-center gap-1 rounded-lg border border-border px-2 py-0.5 text-white/70 transition hover:border-cyan hover:text-cyan disabled:cursor-not-allowed disabled:opacity-50"
+                    class="ml-auto inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-[11px] font-medium text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan disabled:cursor-not-allowed disabled:opacity-50"
                     :title="certStatus[cleanDomain(wild.server)]?.error ? 'Retry' : 'Refresh certificate status'"
                     aria-label="Refresh Let's Encrypt certificate status"
                   >
-                    <Icon icon="mdi:refresh" class="h-3.5 w-3.5" :class="{ 'animate-spin': certStatus[cleanDomain(wild.server)]?.loading }" />
+                    <Icon icon="mdi:refresh" class="h-3 w-3" :class="{ 'animate-spin': certStatus[cleanDomain(wild.server)]?.loading }" />
                     {{ certStatus[cleanDomain(wild.server)]?.error ? 'Retry' : 'Refresh' }}
                   </button>
                 </div>
@@ -3053,49 +3403,160 @@ watch(activeTab, (tab) => {
     </main>
 
     <!-- Domain modal -->
-    <div v-if="domainModal.open" class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" @click.self="closeDomainModal">
-      <div class="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-border bg-card p-6 shadow-2xl">
+    <!-- Porkbun domain picker (above the Add Root Domain modal, which is z-50) -->
+    <div v-if="porkbunPicker.open" class="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 p-4" @click.self="closePorkbunPicker">
+      <div class="flex max-h-[85vh] w-full max-w-lg flex-col rounded-2xl border border-border bg-card p-6 shadow-2xl">
         <div class="mb-4 flex items-start justify-between gap-3">
           <div class="flex min-w-0 items-start gap-3">
-            <div
-              class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-bg"
-              :class="domainModal.kind === 'wildcard' ? 'text-violet-400' : 'text-cyan'"
-            >
-              <Icon :icon="domainModalIcon" class="h-4 w-4" />
+            <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-bg text-cyan">
+              <Icon icon="mdi:dns-outline" class="h-4 w-4" />
             </div>
             <div class="min-w-0">
-              <h2 class="text-xl font-bold text-white">{{ domainModalTitle }}</h2>
-              <p class="mt-0.5 text-xs text-muted">{{ domainModalDescription }}</p>
+              <h2 class="text-xl font-bold text-white">Select a Porkbun domain</h2>
+              <p class="mt-0.5 text-xs text-muted">Pick a domain to add as a root domain in Servix.</p>
             </div>
           </div>
-          <button @click="closeDomainModal" class="shrink-0 text-white/50 hover:text-white" aria-label="Close">
+          <button @click="closePorkbunPicker" class="shrink-0 text-white/50 hover:text-white" aria-label="Close">
             <Icon icon="mdi:close" class="h-5 w-5" />
           </button>
         </div>
 
-        <div class="mb-4">
-          <div class="flex flex-col gap-3 sm:flex-row sm:items-end">
+        <div class="relative mb-3">
+          <Icon icon="mdi:magnify" class="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" />
+          <input
+            v-model="porkbunPicker.search"
+            type="search"
+            placeholder="Search domains"
+            class="w-full rounded-lg border border-border bg-input py-2 pl-8 pr-3 text-sm text-white placeholder-white/40 focus:border-cyan focus:outline-none focus:ring-2 focus:ring-cyan/20"
+          />
+        </div>
+
+        <!-- Loading -->
+        <div v-if="porkbunPicker.loading" class="flex items-center justify-center gap-2 rounded-lg border border-border/70 bg-bg/40 py-10 text-sm text-muted">
+          <Icon icon="mdi:loading" class="h-4 w-4 animate-spin" />
+          Loading domains from Porkbun…
+        </div>
+
+        <!-- Error -->
+        <div v-else-if="porkbunPicker.error" class="rounded-lg border border-red-400/30 bg-red-500/10 px-3 py-3">
+          <p class="flex items-start gap-2 text-sm text-red-300">
+            <Icon icon="mdi:alert-circle" class="mt-0.5 h-4 w-4 shrink-0" />
+            <span class="min-w-0 break-words">{{ porkbunPicker.error }}</span>
+          </p>
+          <button
+            @click="loadPorkbunDomains"
+            class="mt-2 flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-xs text-white/70 transition hover:border-cyan hover:text-cyan"
+          >
+            <Icon icon="mdi:refresh" class="h-3.5 w-3.5" />
+            Retry
+          </button>
+        </div>
+
+        <!-- Empty -->
+        <div v-else-if="porkbunPickerDomains.length === 0" class="rounded-lg border border-dashed border-border-light px-3 py-10 text-center text-sm text-muted">
+          <Icon icon="mdi:earth-off" class="mx-auto mb-2 h-8 w-8 text-muted" />
+          <template v-if="porkbunPicker.search">No domains match “{{ porkbunPicker.search }}”.</template>
+          <template v-else>No domains found in this Porkbun account.</template>
+        </div>
+
+        <!-- List -->
+        <ul v-else class="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
+          <li
+            v-for="d in porkbunPickerDomains"
+            :key="d.domain"
+            class="flex items-center gap-3 rounded-lg border border-border bg-input px-3 py-2"
+          >
+            <div class="min-w-0 flex-1">
+              <p class="truncate font-mono text-sm text-white">{{ d.domain }}</p>
+              <p class="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-muted">
+                <span v-if="d.expireDate" class="flex items-center gap-1">
+                  <Icon icon="mdi:calendar-clock" class="h-3 w-3" />
+                  <!-- Green when the expiry date is shared by more than one domain -->
+                  <span :class="expiryDateTone(d)">{{ d.expireDate.slice(0, 10) }}</span>
+                  <span v-if="expiryDaysLeft(d.expireDate) !== null" class="opacity-80">
+                    ({{ expiryDaysLeft(d.expireDate) }}d)
+                  </span>
+                </span>
+              </p>
+            </div>
+            <button
+              v-if="isDomainConfigured(d.domain)"
+              disabled
+              class="shrink-0 cursor-not-allowed rounded-lg border border-border px-3 py-1.5 text-xs text-white/40"
+            >
+              Added
+            </button>
+            <button
+              v-else
+              @click="usePorkbunDomain(d.domain)"
+              class="flex shrink-0 items-center gap-1.5 rounded-lg bg-cyan px-3 py-1.5 text-xs font-semibold text-navy transition hover:bg-cyan-400"
+            >
+              <Icon icon="mdi:check" class="h-3.5 w-3.5" />
+              Use
+            </button>
+          </li>
+        </ul>
+
+        <div class="mt-4 flex justify-end">
+          <button @click="closePorkbunPicker" class="rounded-lg border border-border px-4 py-2 text-sm text-white/70 hover:border-white">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <div
+      v-if="domainModal.open"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      @click.self="closeDomainModal"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="domain-modal-title"
+    >
+      <div class="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-2xl">
+        <div class="flex items-start justify-between gap-3 border-b border-border px-6 py-4">
+          <div class="flex min-w-0 items-start gap-3">
+            <div
+              class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-cyan/20 bg-cyan/10"
+              :class="domainModal.kind === 'wildcard' ? 'border-violet-400/20 bg-violet-500/10 text-violet-400' : 'text-cyan'"
+            >
+              <Icon :icon="domainModalIcon" class="h-5 w-5" />
+            </div>
+            <div class="min-w-0">
+              <h2 id="domain-modal-title" class="text-lg font-bold leading-6 text-white">{{ domainModalTitle }}</h2>
+              <p class="mt-0.5 text-xs leading-5 text-muted">{{ domainModalDescription }}</p>
+            </div>
+          </div>
+          <button
+            @click="closeDomainModal"
+            class="-mr-1 shrink-0 rounded-lg p-1.5 text-white/50 transition hover:bg-white/5 hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40"
+            aria-label="Close"
+          >
+            <Icon icon="mdi:close" class="h-5 w-5" />
+          </button>
+        </div>
+
+        <div class="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-5">
+        <div>
+          <div class="flex flex-col gap-3 sm:flex-row sm:items-start">
             <div class="min-w-0 flex-1">
               <!-- Subdomain: label input, then the locked parent as a suffix -->
               <template v-if="domainModal.kind === 'sub'">
-                <label class="mb-1 block text-sm text-white/70">Subdomain</label>
-                <div class="flex items-center gap-2">
+                <label class="mb-1.5 block text-xs font-medium text-muted">Subdomain</label>
+                <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
                   <input
                     v-model="domainInput.sub"
                     placeholder="test"
                     autocomplete="off"
                     spellcheck="false"
-                    class="w-full min-w-0 flex-1 rounded-lg border border-border bg-input px-3 py-2 text-white placeholder-white/50 focus:border-cyan focus:outline-none"
+                    class="w-full min-w-0 flex-1 rounded-lg border border-border bg-input px-3 py-2 text-sm text-white placeholder-white/50 transition focus:border-cyan focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40"
                     aria-label="Subdomain"
                   />
-                  <span class="flex shrink-0 items-center gap-1 text-sm text-cyan" title="Locked to the domain this subdomain belongs to">
-                    <span class="text-white/40">-</span>
-                    <Icon icon="mdi:earth" class="h-4 w-4" />
-                    <span class="max-w-[14rem] truncate font-mono">{{ domainModal.parentRoot || '—' }}</span>
-                    <Icon icon="mdi:lock-outline" class="h-3.5 w-3.5 text-cyan/60" />
+                  <span class="flex min-w-0 items-center gap-1.5 rounded-lg border border-dashed border-border bg-bg/40 px-2.5 py-2 text-xs text-cyan" title="Locked to the domain this subdomain belongs to">
+                    <Icon icon="mdi:earth" class="h-3.5 w-3.5 shrink-0" />
+                    <span class="truncate font-mono">{{ domainModal.parentRoot || '—' }}</span>
+                    <Icon icon="mdi:lock-outline" class="h-3.5 w-3.5 shrink-0 text-cyan/60" />
                   </span>
                 </div>
-                <p class="mt-1 text-xs text-muted">
+                <p class="mt-1.5 text-xs leading-5 text-muted">
                   Nested subdomains work too, e.g. <span class="text-white/70">api.v2</span>.
                   To use a different parent, close this and use Add subdomain on another domain.
                 </p>
@@ -3103,99 +3564,131 @@ watch(activeTab, (tab) => {
 
               <!-- Root domain (also used when editing a root domain) -->
               <template v-else-if="domainModal.kind === 'root' || (domainModal.kind === 'edit' && domainInput.mode === 'root')">
-                <label class="mb-1 block text-sm text-white/70">Root domain</label>
-                <input
-                  v-model="domainInput.root"
-                  placeholder="example.com"
-                  autocomplete="off"
-                  spellcheck="false"
-                  class="w-full rounded-lg border border-border bg-input px-3 py-2 text-white placeholder-white/50 focus:border-cyan focus:outline-none"
-                  aria-label="Root domain"
-                />
-                <p class="mt-1 text-xs text-muted">Serves exactly one hostname.</p>
+                <label class="mb-1.5 block text-xs font-medium text-muted">Root domain</label>
+                <div class="flex items-stretch gap-2">
+                  <div class="relative min-w-0 flex-1">
+                    <Icon icon="mdi:earth" class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" />
+                    <input
+                      v-model="domainInput.root"
+                      placeholder="example.com"
+                      autocomplete="off"
+                      spellcheck="false"
+                      class="w-full min-w-0 rounded-lg border border-border bg-input py-2 pl-9 pr-3 text-sm text-white placeholder-white/50 transition focus:border-cyan focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40"
+                      aria-label="Root domain"
+                    />
+                  </div>
+                  <!-- Pick a domain from the connected Porkbun account -->
+                  <button
+                    v-if="domainModal.kind === 'root'"
+                    type="button"
+                    @click="openPorkbunPicker"
+                    :disabled="!porkbunConnected"
+                    class="flex shrink-0 items-center gap-1.5 rounded-lg border border-border px-3 text-sm text-white/70 transition hover:border-cyan hover:text-cyan focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40 disabled:cursor-not-allowed disabled:opacity-40"
+                    :title="porkbunConnected ? 'Pick a domain from your Porkbun account' : 'Connect Porkbun in General Settings first'"
+                  >
+                    <Icon icon="mdi:format-list-bulleted" class="h-4 w-4" />
+                    <span>Select</span>
+                  </button>
+                </div>
+                <p v-if="domainModal.kind === 'root'" class="mt-1.5 text-xs leading-5 text-muted">
+                  <template v-if="porkbunConnected">Type a domain or pick one from your Porkbun account.</template>
+                  <template v-else>Type a domain, or connect Porkbun in General Settings to pick one from a list.</template>
+                </p>
+                <p v-else class="mt-1.5 text-xs leading-5 text-muted">Serves exactly one hostname.</p>
               </template>
 
               <!-- Wildcard -->
               <template v-else-if="domainModal.kind === 'wildcard' || domainInput.mode === 'wildcard'">
-                <label class="mb-1 block text-sm text-white/70">Root domain</label>
-                <div class="flex items-center rounded-lg border border-border bg-input focus-within:border-cyan">
-                  <span class="shrink-0 select-none pl-3 font-mono text-white/50">*.</span>
+                <label class="mb-1.5 block text-xs font-medium text-muted">Root domain</label>
+                <div class="flex items-center rounded-lg border border-border bg-input transition focus-within:border-cyan focus-within:ring-2 focus-within:ring-cyan/40">
+                  <span class="shrink-0 select-none pl-3 font-mono text-sm text-violet-400">*.</span>
                   <input
                     v-model="domainInput.root"
                     placeholder="example.com"
                     autocomplete="off"
                     spellcheck="false"
-                    class="w-full bg-transparent px-1 py-2 text-white placeholder-white/50 focus:outline-none"
-                  aria-label="Root domain to cover"
-                />
-              </div>
-              <p class="mt-1 text-xs text-muted">Matches every subdomain — not the root itself.</p>
-            </template>
+                    class="w-full min-w-0 bg-transparent px-1 py-2 pr-3 text-sm text-white placeholder-white/50 focus:outline-none"
+                    aria-label="Root domain to cover"
+                  />
+                </div>
+                <p class="mt-1.5 text-xs leading-5 text-muted">Matches every subdomain — not the root itself.</p>
+              </template>
 
-            <!-- Editing a subdomain: parent is read-only, the label stays editable -->
-            <template v-else>
-              <label class="mb-1 block text-sm text-white/70">Subdomain</label>
-              <div class="flex items-center gap-2">
-                <input
-                  v-model="domainInput.sub"
-                  placeholder="test"
-                  autocomplete="off"
-                  spellcheck="false"
-                  class="w-full min-w-0 flex-1 rounded-lg border border-border bg-input px-3 py-2 text-white placeholder-white/50 focus:border-cyan focus:outline-none"
-                  aria-label="Subdomain"
-                />
-                <span class="flex shrink-0 items-center gap-1 text-sm text-cyan" title="Locked to the domain this subdomain belongs to">
-                  <span class="text-white/40">-</span>
-                  <Icon icon="mdi:earth" class="h-4 w-4" />
-                  <span class="max-w-[14rem] truncate font-mono">{{ domainInput.root || '—' }}</span>
-                  <Icon icon="mdi:lock-outline" class="h-3.5 w-3.5 text-cyan/60" />
-                </span>
-              </div>
-              <p class="mt-1 text-xs text-muted">
-                Nested subdomains work too, e.g. <span class="text-white/70">api.v2</span>.
-                To use a different parent, remove this entry and add it under the other domain.
+              <!-- Editing a subdomain: parent is read-only, the label stays editable -->
+              <template v-else>
+                <label class="mb-1.5 block text-xs font-medium text-muted">Subdomain</label>
+                <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <input
+                    v-model="domainInput.sub"
+                    placeholder="test"
+                    autocomplete="off"
+                    spellcheck="false"
+                    class="w-full min-w-0 flex-1 rounded-lg border border-border bg-input px-3 py-2 text-sm text-white placeholder-white/50 transition focus:border-cyan focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40"
+                    aria-label="Subdomain"
+                  />
+                  <span class="flex min-w-0 items-center gap-1.5 rounded-lg border border-dashed border-border bg-bg/40 px-2.5 py-2 text-xs text-cyan" title="Locked to the domain this subdomain belongs to">
+                    <Icon icon="mdi:earth" class="h-3.5 w-3.5 shrink-0" />
+                    <span class="truncate font-mono">{{ domainInput.root || '—' }}</span>
+                    <Icon icon="mdi:lock-outline" class="h-3.5 w-3.5 shrink-0 text-cyan/60" />
+                  </span>
+                </div>
+                <p class="mt-1.5 text-xs leading-5 text-muted">
+                  Nested subdomains work too, e.g. <span class="text-white/70">api.v2</span>.
+                  To use a different parent, remove this entry and add it under the other domain.
+                </p>
+              </template>
+
+              <p class="mt-2 flex items-center gap-1.5 text-xs">
+                <Icon icon="mdi:domain" class="h-3.5 w-3.5 shrink-0 text-muted" />
+                <span class="text-muted">server_name:</span>
+                <code v-if="domainPreview" class="min-w-0 break-all font-mono text-cyan">{{ domainPreview }}</code>
+                <span v-else class="text-muted">—</span>
               </p>
-            </template>
-
-            <p class="mt-1 flex items-center gap-1.5 text-xs">
-              <Icon icon="mdi:domain" class="h-3.5 w-3.5 shrink-0 text-muted" />
-              <span class="text-muted">server_name:</span>
-              <code v-if="domainPreview" class="break-all font-mono text-cyan">{{ domainPreview }}</code>
-              <span v-else class="text-muted">—</span>
-            </p>
             </div>
-            <div class="sm:w-28">
-              <label class="mb-1 block text-sm text-white/70">listen</label>
-              <input v-model.number="domainModal.server.listen" type="number" class="w-full rounded-lg border border-border bg-input px-3 py-2 text-white focus:border-cyan focus:outline-none" />
+            <!-- Port column: the label sits on the same baseline as "Root domain" -->
+            <div class="w-full shrink-0 sm:w-28">
+              <label class="mb-1.5 block text-xs font-medium text-muted">listen</label>
+              <input
+                v-model.number="domainModal.server.listen"
+                type="number"
+                min="1"
+                max="65535"
+                inputmode="numeric"
+                class="w-full rounded-lg border border-border bg-input px-3 py-2 text-sm text-white transition focus:border-cyan focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40"
+                aria-label="Listen port"
+              />
             </div>
           </div>
         </div>
 
-        <p v-if="domainRootWarning" class="mb-3 flex items-start gap-2 rounded-lg border border-yellow-500/30 bg-yellow-500/10 px-3 py-2 text-sm text-yellow-400">
+        <p v-if="domainRootWarning" class="flex items-start gap-2 rounded-lg border border-yellow-500/30 bg-yellow-500/10 px-3 py-2.5 text-xs leading-5 text-yellow-400">
           <Icon icon="mdi:information-outline" class="mt-0.5 h-4 w-4 shrink-0" />
-          <span>{{ domainRootWarning }}</span>
+          <span class="min-w-0">{{ domainRootWarning }}</span>
         </p>
 
-        <p v-if="domainModal.error" class="mb-3 rounded-lg bg-red-500/10 px-3 py-2 text-sm text-red-400">{{ domainModal.error }}</p>
+        <p v-if="domainModal.error" class="flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2.5 text-xs leading-5 text-red-400" role="alert">
+          <Icon icon="mdi:alert-circle-outline" class="mt-0.5 h-4 w-4 shrink-0" />
+          <span class="min-w-0 break-words">{{ domainModal.error }}</span>
+        </p>
 
         <!-- Existing subdomains of this root domain — Edit Root Domain only -->
-        <div v-if="isEditRootDomain && domainSiblings.length" class="mb-4 rounded-lg border border-border bg-input/60 p-3">
+        <div v-if="isEditRootDomain && domainSiblings.length" class="rounded-xl border border-border bg-input/60 p-3">
           <div class="mb-2 flex items-center justify-between gap-2">
-            <p class="flex items-center gap-1.5 text-xs font-semibold text-white">
-              <Icon icon="mdi:subdirectory-arrow-right" class="h-3.5 w-3.5 text-cyan" />
-              Subdomains of {{ domainEffectiveRoot || 'this domain' }}
-              <span class="rounded-full bg-white/5 px-1.5 py-0.5 text-[10px] font-normal text-muted">{{ domainSiblings.length }}</span>
+            <p class="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-white">
+              <Icon icon="mdi:subdirectory-arrow-right" class="h-3.5 w-3.5 shrink-0 text-cyan" />
+              <span class="truncate">Subdomains of {{ domainEffectiveRoot || 'this domain' }}</span>
+              <span class="shrink-0 rounded-full bg-white/5 px-1.5 py-0.5 text-[10px] font-normal text-muted">{{ domainSiblings.length }}</span>
             </p>
             <button
               @click="openAddSubdomainForRoot(domainEffectiveRoot, domainModal.server)"
-              class="flex items-center gap-1 rounded border border-border px-2 py-0.5 text-xs text-white/70 transition hover:border-cyan hover:text-cyan"
+              class="flex shrink-0 items-center gap-1 rounded-md border border-border px-2 py-1 text-xs text-white/70 transition hover:border-cyan hover:text-cyan focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40"
             >
               <Icon icon="mdi:plus" class="h-3 w-3" />
               Add
             </button>
           </div>
           <ul class="space-y-1">
-            <li v-for="sib in domainSiblings" :key="sib.index" class="flex items-center justify-between gap-2 text-xs">
+            <li v-for="sib in domainSiblings" :key="sib.index" class="flex items-center justify-between gap-2 rounded-md px-1 py-0.5 text-xs">
               <span class="flex min-w-0 items-center gap-1.5">
                 <Icon icon="mdi:web" class="h-3 w-3 shrink-0 text-muted" />
                 <span class="truncate font-mono text-white/80" :title="sib.server.server_name">{{ sib.label }}</span>
@@ -3207,7 +3700,8 @@ watch(activeTab, (tab) => {
         </div>
 
         <!-- Presets: apply a saved template — Edit Root Domain and Add flows -->
-        <div v-if="isEditRootDomain || domainModal.kind === 'root' || domainModal.kind === 'wildcard'" class="mb-4 rounded-lg border border-border bg-input/60 p-3">          <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <div v-if="isEditRootDomain || domainModal.kind === 'root' || domainModal.kind === 'wildcard'" class="rounded-xl border border-border bg-input/60 p-3">
+          <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
             <p class="flex items-center gap-1.5 text-xs font-semibold text-white">
               <Icon icon="mdi:bookmark-outline" class="h-3.5 w-3.5 text-cyan" />
               Preset
@@ -3215,7 +3709,7 @@ watch(activeTab, (tab) => {
             </p>
             <button
               @click="openSavePreset"
-              class="flex items-center gap-1 rounded border border-border px-2 py-0.5 text-xs text-white/70 transition hover:border-cyan hover:text-cyan"
+              class="flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs text-white/70 transition hover:border-cyan hover:text-cyan focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40"
             >
               <Icon icon="mdi:content-save-outline" class="h-3 w-3" />
               Save as preset
@@ -3251,13 +3745,13 @@ watch(activeTab, (tab) => {
           <p v-if="presets.length" class="mt-2 text-[11px] text-muted">Applying a preset replaces SSL settings and locations below. Save the domain to keep it.</p>
 
           <!-- Subdomains that will be created from the applied preset -->
-          <div v-if="domainModal.pendingSubdomains.length" class="mt-2 rounded-lg border border-cyan/30 bg-cyan-500/10 px-3 py-2">
+          <div v-if="domainModal.pendingSubdomains.length" class="mt-2 rounded-lg border border-cyan/30 bg-cyan/10 px-3 py-2.5">
             <p class="flex items-center gap-1.5 text-xs font-semibold text-cyan">
               <Icon icon="mdi:subdirectory-arrow-right" class="h-3.5 w-3.5" />
               Will create {{ domainModal.pendingSubdomains.length }} subdomain{{ domainModal.pendingSubdomains.length === 1 ? '' : 's' }}
             </p>
-            <ul class="mt-1.5 space-y-1.5">
-              <li v-for="sub in domainModal.pendingSubdomains" :key="sub.sub" class="rounded bg-black/20 px-2 py-1.5">
+            <ul class="mt-2 space-y-1.5">
+              <li v-for="sub in domainModal.pendingSubdomains" :key="sub.sub" class="rounded-md border border-border/70 bg-card/60 px-2 py-1.5">
                 <div class="flex items-center gap-1.5 text-[11px] font-semibold text-white/90">
                   <Icon icon="mdi:web" class="h-3.5 w-3.5 text-cyan" />
                   <span class="font-mono">{{ sub.sub }}</span>
@@ -3275,29 +3769,37 @@ watch(activeTab, (tab) => {
           </div>
         </div>
 
-        <div v-if="domainResult.nameservers.length" class="mb-4 rounded-lg border border-cyan/30 bg-cyan-500/10 px-3 py-3">
-          <div class="flex items-start gap-2">
+        <div v-if="domainResult.nameservers.length" class="rounded-xl border border-cyan/30 bg-cyan/10 px-3 py-3">
+          <div class="flex items-start gap-2.5">
             <Icon icon="mdi:cloud-check-outline" class="mt-0.5 h-5 w-5 shrink-0 text-cyan" />
-            <div class="flex-1">
+            <div class="min-w-0 flex-1">
               <p class="text-sm font-semibold text-cyan">
                 {{ domainResult.zoneCreated ? 'Domain added to Cloudflare' : 'Cloudflare zone ready' }}
               </p>
-              <p class="mt-1 text-xs text-cyan/80">
+              <p v-if="domainResult.nameserversApplied" class="mt-1 flex items-start gap-1.5 text-xs text-cyan/80">
+                <Icon icon="mdi:check-circle" class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>
+                  Nameservers were updated automatically at Porkbun for
+                  <span class="font-semibold">{{ domainResult.domain }}</span>.
+                  Propagation can take a few minutes.
+                </span>
+              </p>
+              <p v-else class="mt-1 text-xs text-cyan/80">
                 Set these nameservers in your domain registrar for <span class="font-semibold">{{ domainResult.domain }}</span>.
                 <template v-if="domainResult.zoneCreated">The domain won't resolve until the nameservers are updated.</template>
               </p>
               <ul class="mt-2 space-y-1">
                 <li v-for="ns in domainResult.nameservers" :key="ns" class="flex items-center gap-2 text-sm text-white/80">
-                  <Icon icon="mdi:server-network" class="h-4 w-4 text-cyan/70" />
-                  <code class="rounded bg-black/20 px-1.5 py-0.5 font-mono text-xs">{{ ns }}</code>
+                  <Icon icon="mdi:server-network" class="h-4 w-4 shrink-0 text-cyan/70" />
+                  <code class="min-w-0 break-all rounded-md border border-border/70 bg-card/60 px-1.5 py-0.5 font-mono text-xs">{{ ns }}</code>
                 </li>
               </ul>
-              <div class="mt-2 flex gap-2">
-                <button @click="copyNameservers" class="flex items-center gap-1 rounded border border-cyan/40 px-2 py-1 text-xs text-cyan hover:bg-cyan/10">
+              <div class="mt-2.5 flex flex-wrap gap-2">
+                <button @click="copyNameservers" class="flex items-center gap-1 rounded-md border border-cyan/40 px-2 py-1 text-xs text-cyan transition hover:bg-cyan/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40">
                   <Icon icon="mdi:content-copy" class="h-3.5 w-3.5" />
                   Copy nameservers
                 </button>
-                <button @click="dismissDomainResult" class="flex items-center gap-1 rounded border border-border px-2 py-1 text-xs text-white/60 hover:text-white">
+                <button @click="dismissDomainResult" class="flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs text-white/60 transition hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40">
                   <Icon icon="mdi:close" class="h-3.5 w-3.5" />
                   Dismiss
                 </button>
@@ -3306,34 +3808,71 @@ watch(activeTab, (tab) => {
           </div>
         </div>
 
-        <div class="mb-4">
-          <label class="mb-2 block text-sm font-semibold text-white">SSL / HTTPS</label>
-          <div class="space-y-2">
-            <label class="flex cursor-pointer items-start gap-3 rounded-lg border border-border bg-input p-3 transition hover:border-cyan" :class="domainModal.server.ssl_mode === 'none' ? 'border-cyan ring-1 ring-cyan' : ''">
-              <input v-model="domainModal.server.ssl_mode" type="radio" value="none" class="mt-1 accent-cyan" />
-              <div>
+        <!-- DNS result: A record written by Servix -->
+        <div v-if="domainResult.dns && domainResult.dns.action === 'a-record'" class="rounded-xl border border-cyan/30 bg-cyan/10 px-3 py-3">
+          <div class="flex items-start gap-2.5">
+            <Icon
+              :icon="domainResult.dns.provider === 'cloudflare' ? 'mdi:cloud-off-outline' : 'mdi:dns-outline'"
+              class="mt-0.5 h-5 w-5 shrink-0 text-cyan"
+            />
+            <div class="min-w-0 flex-1">
+              <p class="text-sm font-semibold text-cyan">
+                <template v-if="domainResult.dns.provider === 'cloudflare'">Cloudflare (DNS only / no proxy) + Let's Encrypt</template>
+                <template v-else>Let's Encrypt (A record at Porkbun)</template>
+              </p>
+              <p v-if="domainResult.dns.ip" class="mt-1 text-xs text-cyan/80">
+                A record for <span class="font-mono">{{ domainResult.domain }}</span> →
+                <span class="font-mono">{{ domainResult.dns.ip }}</span>
+                <template v-if="domainResult.dns.provider === 'cloudflare'">
+                  (grey cloud, so the certificate can be issued)
+                </template>
+              </p>
+              <p v-else-if="domainResult.dns.error" class="mt-1 text-xs text-amber-300">{{ domainResult.dns.error }}</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Non-fatal advisories -->
+        <div v-if="domainResult.warnings.length" class="rounded-xl border border-amber-400/30 bg-amber-500/10 px-3 py-2.5">
+          <ul class="space-y-1.5">
+            <li v-for="(w, wi) in domainResult.warnings" :key="wi" class="flex items-start gap-1.5 text-xs text-amber-300">
+              <Icon icon="mdi:alert-outline" class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span class="min-w-0 break-words">{{ w }}</span>
+            </li>
+          </ul>
+        </div>
+
+        <div>
+          <div class="mb-2 flex items-center gap-2">
+            <Icon icon="mdi:shield-lock-outline" class="h-4 w-4 text-cyan" />
+            <label class="text-sm font-semibold text-white">SSL / HTTPS</label>
+          </div>
+          <div class="space-y-2" role="radiogroup" aria-label="SSL / HTTPS">
+            <label class="flex cursor-pointer items-start gap-3 rounded-xl border border-border bg-input p-3 transition hover:border-border-strong focus-within:ring-2 focus-within:ring-cyan/40" :class="domainModal.server.ssl_mode === 'none' ? 'border-cyan bg-cyan/5 ring-1 ring-cyan/50' : ''">
+              <input v-model="domainModal.server.ssl_mode" type="radio" value="none" class="mt-1 h-4 w-4 shrink-0 accent-cyan focus:outline-none" aria-label="No SSL (HTTP only)" />
+              <div class="min-w-0 flex-1">
                 <div class="text-sm font-semibold text-white">No SSL (HTTP only)</div>
-                <div class="text-xs text-white/50">Serve plain HTTP on port 80.</div>
+                <div class="mt-0.5 text-xs leading-5 text-muted">Serve plain HTTP on port 80.</div>
               </div>
             </label>
 
-            <label class="flex cursor-pointer items-start gap-3 rounded-lg border border-border bg-input p-3 transition hover:border-cyan" :class="domainModal.server.ssl_mode === 'cloudflare' ? 'border-cyan ring-1 ring-cyan' : ''">
-              <input v-model="domainModal.server.ssl_mode" type="radio" value="cloudflare" class="mt-1 accent-cyan" />
-              <div class="flex-1">
+            <label class="flex cursor-pointer items-start gap-3 rounded-xl border border-border bg-input p-3 transition hover:border-border-strong focus-within:ring-2 focus-within:ring-cyan/40" :class="domainModal.server.ssl_mode === 'cloudflare' ? 'border-cyan bg-cyan/5 ring-1 ring-cyan/50' : ''">
+              <input v-model="domainModal.server.ssl_mode" type="radio" value="cloudflare" class="mt-1 h-4 w-4 shrink-0 accent-cyan focus:outline-none" aria-label="Cloudflare (proxy + SSL)" />
+              <div class="min-w-0 flex-1">
                 <div class="text-sm font-semibold text-white">Cloudflare (proxy + SSL)</div>
-                <div class="text-xs text-white/50">Cloudflare handles SSL (Flexible + auto HTTPS rewrites).</div>
-                <div v-if="domainModal.server.ssl_mode === 'cloudflare'" class="mt-2 grid grid-cols-2 gap-2">
+                <div class="mt-0.5 text-xs leading-5 text-muted">Cloudflare handles SSL (Flexible + auto HTTPS rewrites).</div>
+                <div v-if="domainModal.server.ssl_mode === 'cloudflare'" class="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <div>
-                    <label class="mb-1 block text-xs text-white/60">SSL Mode</label>
-                    <select v-model="domainModal.server.cloudflare.ssl_mode" class="w-full rounded border border-border bg-input px-2 py-1 text-white">
+                    <label class="mb-1 block text-xs text-muted">SSL Mode</label>
+                    <!-- Cloudflare terminates TLS; the origin is reached over HTTP,
+                         so the zone must stay on Flexible. -->
+                    <select v-model="domainModal.server.cloudflare.ssl_mode" class="w-full rounded-lg border border-border bg-card px-2 py-1.5 text-sm text-white transition focus:border-cyan focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40">
                       <option value="flexible">Flexible</option>
-                      <option value="full">Full</option>
-                      <option value="strict">Strict</option>
                     </select>
                   </div>
                   <div>
-                    <label class="mb-1 block text-xs text-white/60">Auto HTTPS Rewrites</label>
-                    <select v-model="domainModal.server.cloudflare.automatic_https_rewrites" class="w-full rounded border border-border bg-input px-2 py-1 text-white">
+                    <label class="mb-1 block text-xs text-muted">Auto HTTPS Rewrites</label>
+                    <select v-model="domainModal.server.cloudflare.automatic_https_rewrites" class="w-full rounded-lg border border-border bg-card px-2 py-1.5 text-sm text-white transition focus:border-cyan focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40">
                       <option value="on">On</option>
                       <option value="off">Off</option>
                     </select>
@@ -3342,20 +3881,20 @@ watch(activeTab, (tab) => {
               </div>
             </label>
 
-            <label class="flex cursor-pointer items-start gap-3 rounded-lg border border-border bg-input p-3 transition hover:border-cyan" :class="domainModal.server.ssl_mode === 'letsencrypt' ? 'border-cyan ring-1 ring-cyan' : ''">
-              <input v-model="domainModal.server.ssl_mode" type="radio" value="letsencrypt" class="mt-1 accent-cyan" />
-              <div class="flex-1">
+            <label class="flex cursor-pointer items-start gap-3 rounded-xl border border-border bg-input p-3 transition hover:border-border-strong focus-within:ring-2 focus-within:ring-cyan/40" :class="domainModal.server.ssl_mode === 'letsencrypt' ? 'border-cyan bg-cyan/5 ring-1 ring-cyan/50' : ''">
+              <input v-model="domainModal.server.ssl_mode" type="radio" value="letsencrypt" class="mt-1 h-4 w-4 shrink-0 accent-cyan focus:outline-none" aria-label="Let's Encrypt (auto-renew)" />
+              <div class="min-w-0 flex-1">
                 <div class="text-sm font-semibold text-white">Let's Encrypt (auto-renew)</div>
-                <div class="text-xs text-white/50">Request a certificate automatically with auto-renewal.</div>
-                <div v-if="domainModal.server.ssl_mode === 'letsencrypt'" class="mt-2">
-                  <label class="mb-1 block text-xs text-white/60">Email (for certificate)</label>
+                <div class="mt-0.5 text-xs leading-5 text-muted">Request a certificate automatically with auto-renewal.</div>
+                <div v-if="domainModal.server.ssl_mode === 'letsencrypt'" class="mt-2.5">
+                  <label class="mb-1 block text-xs text-muted">Email (for certificate)</label>
                   <input
                     v-model="domainModal.server.ssl_email"
                     type="email"
                     :placeholder="config.ssl_email || 'admin@test.com'"
-                    class="w-full rounded border border-border bg-input px-2 py-1 text-white placeholder-white/40"
+                    class="w-full rounded-lg border border-border bg-card px-2 py-1.5 text-sm text-white placeholder-white/40 transition focus:border-cyan focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40"
                   />
-                  <p class="mt-1 text-xs text-muted">
+                  <p class="mt-1.5 text-xs leading-5 text-muted">
                     <template v-if="config.ssl_email">
                       Defaults to <span class="text-cyan">{{ config.ssl_email }}</span> from General Settings. Leave blank to use it.
                     </template>
@@ -3369,54 +3908,71 @@ watch(activeTab, (tab) => {
           </div>
         </div>
 
-        <div class="mb-4">
-          <div class="mb-2 flex items-center justify-between">
-            <label class="text-sm font-semibold text-white">Locations</label>
-            <button @click="addLocation(domainModal.server)" class="text-cyan">+ Add Location</button>
+        <div>
+          <div class="mb-2 flex items-center justify-between gap-2">
+            <label class="flex items-center gap-2 text-sm font-semibold text-white">
+              <Icon icon="mdi:map-marker-path" class="h-4 w-4 text-cyan" />
+              Locations
+              <span class="rounded-full bg-white/5 px-1.5 py-0.5 text-[10px] font-normal text-muted">{{ domainModal.server.locations.length }}</span>
+            </label>
+            <button
+              @click="addLocation(domainModal.server)"
+              class="flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs text-white/70 transition hover:border-cyan hover:text-cyan focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40"
+            >
+              <Icon icon="mdi:plus" class="h-3.5 w-3.5" />
+              Add Location
+            </button>
           </div>
-          <div v-for="(loc, li) in domainModal.server.locations" :key="li" class="mb-2 rounded-lg border border-border bg-input p-3">
-            <div class="mb-2 flex items-center justify-between">
-              <div class="flex flex-wrap gap-1 rounded-lg border border-border bg-card p-0.5">
+          <div v-for="(loc, li) in domainModal.server.locations" :key="li" class="mb-2 rounded-xl border border-border bg-input p-3 last:mb-0">
+            <div class="mb-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-border pb-2.5">
+              <div class="flex flex-wrap gap-0.5 rounded-lg border border-border bg-card p-0.5">
                 <button
                   @click="loc.type = 'proxy'"
-                  class="rounded px-2.5 py-1 text-xs font-medium transition focus:outline-none focus:ring-2 focus:ring-cyan/30"
-                  :class="(loc.type || 'proxy') === 'proxy' ? 'bg-cyan/10 text-cyan' : 'text-white/60 hover:text-white'"
+                  class="rounded-md px-2.5 py-1 text-xs font-medium transition focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40"
+                  :class="(loc.type || 'proxy') === 'proxy' ? 'bg-cyan/15 text-cyan shadow-sm' : 'text-white/60 hover:text-white'"
                 >
                   Reverse Proxy
                 </button>
                 <button
                   @click="loc.type = 'static'"
-                  class="rounded px-2.5 py-1 text-xs font-medium transition focus:outline-none focus:ring-2 focus:ring-cyan/30"
-                  :class="loc.type === 'static' ? 'bg-cyan/10 text-cyan' : 'text-white/60 hover:text-white'"
+                  class="rounded-md px-2.5 py-1 text-xs font-medium transition focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40"
+                  :class="loc.type === 'static' ? 'bg-cyan/15 text-cyan shadow-sm' : 'text-white/60 hover:text-white'"
                 >
                   Static Files
                 </button>
                 <button
                   @click="loc.type = 'app'"
-                  class="rounded px-2.5 py-1 text-xs font-medium transition focus:outline-none focus:ring-2 focus:ring-cyan/30"
-                  :class="loc.type === 'app' ? 'bg-cyan/10 text-cyan' : 'text-white/60 hover:text-white'"
+                  class="rounded-md px-2.5 py-1 text-xs font-medium transition focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40"
+                  :class="loc.type === 'app' ? 'bg-cyan/15 text-cyan shadow-sm' : 'text-white/60 hover:text-white'"
                 >
                   Deployed App
                 </button>
               </div>
-              <button @click="removeLocation(domainModal.server, Number(li))" class="text-xs text-red-400 hover:text-red-300">Remove</button>
+              <button
+                @click="removeLocation(domainModal.server, Number(li))"
+                class="flex items-center gap-1 rounded-md px-1.5 py-1 text-xs text-red-400 transition hover:bg-red-500/10 hover:text-red-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-400/40"
+                aria-label="Remove location"
+              >
+                <Icon icon="mdi:trash-can-outline" class="h-3.5 w-3.5" />
+                Remove
+              </button>
             </div>
 
-            <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
               <div>
-                <label class="mb-1 block text-xs text-white/60">path</label>
-                <input v-model="loc.path" class="w-full rounded border border-border bg-card px-2 py-1 text-white" />
+                <label class="mb-1 block text-xs text-muted">path</label>
+                <input v-model="loc.path" class="w-full rounded-lg border border-border bg-card px-2 py-1.5 font-mono text-sm text-white transition focus:border-cyan focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40" />
               </div>
 
               <!-- Proxy mode -->
               <template v-if="(loc.type || 'proxy') === 'proxy'">
                 <div class="sm:col-span-2">
-                  <label class="mb-1 block text-xs text-white/60">proxy_pass</label>
-                  <div class="flex gap-1">
-                    <input v-model="loc.proxy_pass" placeholder="http://127.0.0.1:3000" class="w-full rounded border border-border bg-card px-2 py-1 text-white placeholder-white/40" />
+                  <label class="mb-1 block text-xs text-muted">proxy_pass</label>
+                  <div class="flex gap-1.5">
+                    <input v-model="loc.proxy_pass" placeholder="http://127.0.0.1:3000" class="w-full min-w-0 rounded-lg border border-border bg-card px-2 py-1.5 font-mono text-sm text-white placeholder-white/40 transition focus:border-cyan focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40" />
                     <button
                       @click="openPortPicker(loc)"
-                      class="flex shrink-0 items-center gap-1 rounded border border-border px-2 text-xs text-white/70 transition hover:border-cyan hover:text-cyan"
+                      class="flex shrink-0 items-center gap-1 rounded-lg border border-border px-2.5 text-xs text-white/70 transition hover:border-cyan hover:text-cyan focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40"
                       title="Scan open ports"
                     >
                       <Icon icon="mdi:radar" class="h-3.5 w-3.5" />
@@ -3429,30 +3985,30 @@ watch(activeTab, (tab) => {
               <!-- Deployed app mode -->
               <template v-else-if="loc.type === 'app'">
                 <div class="sm:col-span-2">
-                  <label class="mb-1 block text-xs text-white/60">deployed app</label>
+                  <label class="mb-1 block text-xs text-muted">deployed app</label>
                   <select
                     :value="loc.app_id ?? ''"
                     @change="loc.app_id = ($event.target as HTMLSelectElement).value"
-                    class="w-full rounded border border-border bg-card px-2 py-1 text-xs text-white"
+                    class="w-full rounded-lg border border-border bg-card px-2 py-1.5 text-sm text-white transition focus:border-cyan focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40"
                   >
                     <option value="" disabled>Select app…</option>
                     <option v-for="app in deployApps" :key="app.id" :value="app.id">
                       {{ app.name }}<template v-if="!appProxyUrl(app)"> (not deployed)</template>
                     </option>
                   </select>
-                  <p class="mt-1 text-[10px] text-muted">The container's random port is resolved automatically on each deploy.</p>
+                  <p class="mt-1 text-[11px] leading-4 text-muted">The container's random port is resolved automatically on each deploy.</p>
                 </div>
               </template>
 
               <!-- Static mode -->
               <template v-else>
                 <div class="sm:col-span-2">
-                  <label class="mb-1 block text-xs text-white/60">root (folder)</label>
-                  <div class="flex gap-1">
-                    <input v-model="loc.root" placeholder="./public" class="w-full rounded border border-border bg-card px-2 py-1 text-white placeholder-white/40" />
+                  <label class="mb-1 block text-xs text-muted">root (folder)</label>
+                  <div class="flex gap-1.5">
+                    <input v-model="loc.root" placeholder="./public" class="w-full min-w-0 rounded-lg border border-border bg-card px-2 py-1.5 font-mono text-sm text-white placeholder-white/40 transition focus:border-cyan focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40" />
                     <button
                       @click="openFolderPicker(loc)"
-                      class="flex shrink-0 items-center gap-1 rounded border border-border px-2 text-xs text-white/70 transition hover:border-cyan hover:text-cyan"
+                      class="flex shrink-0 items-center gap-1 rounded-lg border border-border px-2.5 text-xs text-white/70 transition hover:border-cyan hover:text-cyan focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40"
                       title="Browse folders"
                     >
                       <Icon icon="mdi:folder-search-outline" class="h-3.5 w-3.5" />
@@ -3461,25 +4017,25 @@ watch(activeTab, (tab) => {
                   </div>
                 </div>
                 <div>
-                  <label class="mb-1 block text-xs text-white/60">index</label>
-                  <input v-model="loc.index" placeholder="index.html" class="w-full rounded border border-border bg-card px-2 py-1 text-white placeholder-white/40" />
+                  <label class="mb-1 block text-xs text-muted">index</label>
+                  <input v-model="loc.index" placeholder="index.html" class="w-full rounded-lg border border-border bg-card px-2 py-1.5 font-mono text-sm text-white placeholder-white/40 transition focus:border-cyan focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40" />
                 </div>
               </template>
             </div>
 
-            <div v-if="(loc.type || 'proxy') === 'proxy'" class="mt-2">
-              <label class="flex items-center gap-2 text-xs text-white/70">
-                <input v-model="loc.websocket" type="checkbox" class="accent-cyan" />
+            <div v-if="(loc.type || 'proxy') === 'proxy'" class="mt-2.5">
+              <label class="flex w-fit cursor-pointer items-center gap-2 rounded-md px-1 py-0.5 text-xs text-white/70">
+                <input v-model="loc.websocket" type="checkbox" class="h-3.5 w-3.5 accent-cyan" />
                 WebSocket
               </label>
             </div>
 
-            <div v-else-if="loc.type === 'static'" class="mt-2">
+            <div v-else-if="loc.type === 'static'" class="mt-2.5">
               <label class="flex cursor-pointer items-start gap-2 text-xs text-white/70">
-                <input v-model="loc.autoindex" type="checkbox" class="mt-0.5 accent-cyan" />
+                <input v-model="loc.autoindex" type="checkbox" class="mt-0.5 h-3.5 w-3.5 accent-cyan" />
                 <span class="min-w-0">
                   <span class="block">Directory listing</span>
-                  <span class="block text-[11px] text-muted">
+                  <span class="block text-[11px] leading-4 text-muted">
                     Show an <span class="font-mono">Index of /</span> page when the folder has no
                     <span class="font-mono">{{ loc.index || 'index.html' }}</span>. Off returns 403 instead.
                   </span>
@@ -3489,9 +4045,22 @@ watch(activeTab, (tab) => {
           </div>
         </div>
 
-        <div class="flex justify-end gap-3">
-          <button @click="closeDomainModal" class="rounded-lg border border-border px-4 py-2 text-sm text-white/70 hover:border-white">Cancel</button>
-          <button @click="saveDomain" :disabled="domainModal.saving" class="rounded-lg bg-cyan px-4 py-2 text-sm font-semibold text-navy transition hover:bg-cyan-400 focus:outline-none focus:ring-2 focus:ring-cyan/40 disabled:cursor-not-allowed disabled:opacity-50">
+        </div>
+
+        <div class="flex items-center justify-end gap-2 border-t border-border bg-bg/40 px-6 py-4">
+          <button
+            @click="closeDomainModal"
+            :disabled="domainModal.saving"
+            class="rounded-lg border border-border px-4 py-2 text-sm text-white/70 transition hover:border-border-strong hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Cancel
+          </button>
+          <button
+            @click="saveDomain"
+            :disabled="domainModal.saving"
+            class="flex min-w-[9rem] items-center justify-center gap-2 rounded-lg bg-cyan px-4 py-2 text-sm font-semibold text-navy shadow-sm transition hover:bg-cyan-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan/40 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Icon v-if="domainModal.saving" icon="mdi:loading" class="h-4 w-4 animate-spin" />
             {{ domainSubmitLabel }}
           </button>
         </div>
