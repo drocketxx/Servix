@@ -11,11 +11,10 @@
 #   SERVIX_NO_SERVICE=1     skip the systemd unit (Linux only)
 #
 set -euo pipefail
-
-REPO="drocketxx/Servix"
 VERSION="${SERVIX_VERSION:-main}"
 INSTALL_DIR="${SERVIX_DIR:-$HOME/.servix}"
 NODE_MIN_MAJOR=22
+REPO="drocketxx/Servix"
 
 # --- pretty output -----------------------------------------------------------
 if [ -t 1 ]; then
@@ -28,6 +27,19 @@ info()  { printf '%s==>%s %s\n' "$CYAN" "$RESET" "$*"; }
 ok()    { printf '%s[ok]%s  %s\n' "$GREEN" "$RESET" "$*"; }
 warn()  { printf '%s!%s  %s\n' "$YELLOW" "$RESET" "$*" >&2; }
 die()   { printf '%s[x]%s  %s\n' "$RED" "$RESET" "$*" >&2; exit 1; }
+
+# Ask for the dashboard path (default /c0nfig). Reads from /dev/tty so it also
+# works with `curl ... | bash`; skips the prompt when there is no terminal.
+DEFAULT_WIZARD="/c0nfig"
+WIZARD_PATH="${SERVIX_WIZARD_PATH:-}"
+if [ -z "$WIZARD_PATH" ] && [ -r /dev/tty ] && [ -t 1 ]; then
+  printf 'Dashboard path [%s]: ' "$DEFAULT_WIZARD" > /dev/tty
+  read -r WIZARD_PATH < /dev/tty || WIZARD_PATH=""
+fi
+[ -n "$WIZARD_PATH" ] || WIZARD_PATH="$DEFAULT_WIZARD"
+case "$WIZARD_PATH" in /*) ;; *) WIZARD_PATH="/$WIZARD_PATH" ;; esac
+ok "Dashboard path: $WIZARD_PATH"
+
 
 # --- requirements ------------------------------------------------------------
 need() { command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"; }
@@ -104,14 +116,14 @@ ok "Servix built"
 
 # --- first-run config --------------------------------------------------------
 if [ ! -f "$INSTALL_DIR/servix.json" ]; then
-  cat > "$INSTALL_DIR/servix.json" <<'JSON'
+  cat > "$INSTALL_DIR/servix.json" <<JSON
 {
-  "wizard": { "path": "/c0nfig" },
+  "wizard": { "path": "$WIZARD_PATH" },
   "dashboard": { "retention_hours": 24 },
   "servers": []
 }
 JSON
-  ok "Created servix.json"
+  ok "Created servix.json (dashboard at $WIZARD_PATH)"
 else
   ok "Kept existing servix.json"
 fi
@@ -189,10 +201,20 @@ else
   warn "Could not start automatically (ports 80/443 need root). Run: sudo servix start"
 fi
 
-WIZARD_PATH="$("$BUNDLED_NODE" -e "const fs=require('fs');try{const c=JSON.parse(fs.readFileSync(process.env.SERVIX_CONFIG,'utf8'));console.log((c.wizard&&c.wizard.path)||'/c0nfig')}catch{console.log('/c0nfig')}" 2>/dev/null || echo /c0nfig)"
+# --- dashboard URL -----------------------------------------------------------
+# Show the real address users should open (not localhost:80).
+LAN_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
+[ -n "$LAN_IP" ] || LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+PUBLIC_IP="$(curl -fsS --max-time 3 https://api.ipify.org 2>/dev/null || true)"
+PORT_LABEL="$PORT"; [ "$PORT" = "80" ] && PORT_LABEL=""
+LAN_URL="http://${LAN_IP:-localhost}${PORT_LABEL}${WIZARD_PATH}"
+PUBLIC_URL="http://${PUBLIC_IP:-<server-ip>}${PORT_LABEL}${WIZARD_PATH}"
 # --- done --------------------------------------------------------------------
 printf '\n%s%sServix is installed%s\n\n' "$BOLD" "$GREEN" "$RESET"
-printf '  Dashboard: %shttp://localhost:%s%s%s (set the admin password on first run)\n' "$CYAN" "$PORT" "$WIZARD_PATH" "$RESET"
+printf '  Dashboard: %s%s%s\n' "$CYAN" "$LAN_URL" "$RESET"
+printf '             %s%s%s\n' "$CYAN" "$PUBLIC_URL" "$RESET"
+printf '             (set the admin password on first run)\n'
+printf '  Local:     %shttp://localhost%s%s%s\n' "$DIM" "$PORT_LABEL" "$WIZARD_PATH" "$RESET"
 printf '  Config:    %s%s/servix.json%s\n' "$DIM" "$INSTALL_DIR" "$RESET"
 printf '  Node:      %s%s%s (bundled)\n' "$DIM" "$BUNDLED_NODE" "$RESET"
 printf '  Commands:  %sservix status | logs | stop | restart | update%s\n\n' "$CYAN" "$RESET"

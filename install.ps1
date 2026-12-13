@@ -86,16 +86,23 @@ try {
   Write-Ok 'Servix built'
 
   # --- first-run config ------------------------------------------------------
+  # Ask for the dashboard path (default /c0nfig) when no config exists yet.
   $configPath = Join-Path $InstallDir 'servix.json'
   if (-not (Test-Path $configPath)) {
-    @'
+    $chosen = $env:SERVIX_WIZARD_PATH
+    if (-not $chosen) {
+      try { $chosen = Read-Host 'Dashboard path [/c0nfig]' } catch { $chosen = '' }
+    }
+    if (-not $chosen) { $chosen = '/c0nfig' }
+    if (-not $chosen.StartsWith('/')) { $chosen = "/$chosen" }
+    @"
 {
-  "wizard": { "path": "/c0nfig" },
+  "wizard": { "path": "$chosen" },
   "dashboard": { "retention_hours": 24 },
   "servers": []
 }
-'@ | Set-Content -Path $configPath -Encoding utf8
-    Write-Ok 'Created servix.json'
+"@ | Set-Content -Path $configPath -Encoding utf8
+    Write-Ok "Created servix.json (dashboard at $chosen)"
   } else {
     Write-Ok 'Kept existing servix.json'
   }
@@ -138,7 +145,10 @@ try {
   $cli = Join-Path $InstallDir 'server\dist\cli\index.js'
   $port = if ($env:SERVIX_PORT) { [int]$env:SERVIX_PORT } else { 80 }
   $wizardPath = '/c0nfig'
-  try { $cfgJson = Get-Content $configPath -Raw | ConvertFrom-Json; if ($cfgJson.wizard.path) { $wizardPath = $cfgJson.wizard.path } } catch { }
+  try { $cfgJson = (Get-Content $configPath -Raw | ConvertFrom-Json); if ($cfgJson.wizard.path) { $wizardPath = $cfgJson.wizard.path } } catch { }
+  $lanIp = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '127.*' -and $_.PrefixOrigin -ne 'WellKnown' } | Select-Object -First 1).IPAddress
+  $portLabel = if ($port -eq 80) { '' } else { ":$port" }
+  $lanUrl = "http://$($(if ($lanIp) { $lanIp } else { 'localhost' }))$portLabel$wizardPath"
   $started = $false
   try {
     & node $cli start | Out-Null
@@ -163,7 +173,7 @@ try {
   Write-Host ''
   Write-Host 'Servix is installed and running' -ForegroundColor Green
   Write-Host ''
-  Write-Host "  Dashboard: http://localhost:$port$wizardPath" -ForegroundColor Cyan
+  Write-Host "  Dashboard: $lanUrl" -ForegroundColor Cyan
   Write-Host '             (set the admin password on first run)'
   Write-Host "  Config:    $configPath"
   Write-Host ''
