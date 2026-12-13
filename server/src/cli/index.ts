@@ -1,0 +1,454 @@
+#!/usr/bin/env node
+/**
+ * Servix CLI
+ *
+ *   servix start | stop | restart | status | logs
+ *   servix ls
+ *   servix repass
+ *   servix config path|show|edit
+ *   servix domain list|add|rm
+ *   servix check
+ *   servix version | help
+ *
+ * The CLI reads `servix.json` and the runtime state next to it, so it works
+ * whether or not the server is running.
+ */
+import { spawn } from 'node:child_process';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, openSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createInterface } from 'node:readline/promises';
+import { stdin, stdout } from 'node:process';
+import bcrypt from 'bcryptjs';
+import { resolveConfigPath, loadConfig, saveConfig } from '../config/load.ts';
+import { servixConfigSchema } from '../config/schema.ts';
+import type { ServixConfig } from '../config/types.ts';
+
+const PKG_VERSION = '0.1.0';
+
+// --- output helpers ----------------------------------------------------------
+const useColor = stdout.isTTY && !process.env.NO_COLOR;
+const c = (code: string, s: string) => (useColor ? `\u001b[${code}m${s}\u001b[0m` : s);
+const bold = (s: string) => c('1', s);
+const dim = (s: string) => c('2', s);
+const red = (s: string) => c('31', s);
+const green = (s: string) => c('32', s);
+const yellow = (s: string) => c('33', s);
+const cyan = (s: string) => c('36', s);
+
+const ok = (s: string) => console.log(`${green('[ok]')} ${s}`);
+const warn = (s: string) => console.log(`${yellow('[!]')} ${s}`);
+const fail = (s: string): never => {
+  console.error(`${red('[x]')} ${s}`);
+  process.exit(1);
+};
+
+// --- paths -------------------------------------------------------------------
+const CONFIG_PATH = resolveConfigPath();
+const STATE_DIR = join(dirname(CONFIG_PATH), '.servix-state');
+const PID_FILE = join(STATE_DIR, 'servix.pid');
+const LOG_FILE = join(STATE_DIR, 'servix.log');
+
+function serverEntry(): string {
+  // dist/cli/index.js -> dist/index.js (built) or src/cli/index.ts -> src/index.ts (dev)
+  const here = dirname(fileURLToPath(import.meta.url));
+  const isDist = here.split(/[\\/]/).slice(-2).join('/') === 'dist/cli';
+  const serverRoot = isDist ? resolve(here, '..', '..') : resolve(here, '..', '..');
+  const entry = join(serverRoot, isDist ? 'dist' : 'src', isDist ? 'index.js' : 'index.ts');
+  if (!existsSync(entry)) {
+    fail(`server entry not found: ${entry} - run "npm run build" first`);
+  }
+  return entry;
+}
+
+function readPid(): number | null {
+  try {
+    const pid = Number(readFileSync(PID_FILE, 'utf8').trim());
+    return Number.isFinite(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+function isRunning(pid: number | null): boolean {
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function runningPid(): number | null {
+  const pid = readPid();
+  return isRunning(pid) ? pid : null;
+}
+
+function loadCfg(): ServixConfig {
+  if (!existsSync(CONFIG_PATH)) fail(`config not found: ${CONFIG_PATH}`);
+  return loadConfig().config;
+}
+
+// --- commands ----------------------------------------------------------------
+function cmdStart(): void {
+  const pid = runningPid();
+  if (pid) {
+    ok(`Servix is already running (pid ${pid})`);
+    return;
+  }
+  const cfg = loadCfg();
+  mkdirSync(STATE_DIR, { recursive: true });
+  const out = openSync(LOG_FILE, 'a');
+  const child = spawn(process.execPath, [serverEntry()], {
+    cwd: dirname(CONFIG_PATH),
+    detached: true,
+    stdio: ['ignore', out, out],
+    env: { ...process.env, SERVIX_CONFIG: CONFIG_PATH },
+  });
+  child.unref();
+  if (!child.pid) fail('could not start the server');
+  writeFileSync(PID_FILE, String(child.pid));
+  ok(`Servix started (pid ${child.pid})`);
+  console.log(`  ${dim('logs:')} ${LOG_FILE}`);
+  console.log(`  ${dim('dashboard:')} ${cyan(`http://localhost${cfg.wizard.path}`)}`);
+}
+
+function cmdStop(): void {
+  const pid = runningPid();
+  if (!pid) {
+    ok('Servix is not running');
+    return;
+  }
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch {
+    /* already gone */
+  }
+  const deadline = Date.now() + 10_000;
+  const wait = () => {
+    if (!isRunning(pid)) {
+      if (existsSync(PID_FILE)) writeFileSync(PID_FILE, '');
+      ok(`Servix stopped (pid ${pid})`);
+      return;
+    }
+    if (Date.now() > deadline) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        /* ignore */
+      }
+      warn(`Servix did not stop gracefully - killed (pid ${pid})`);
+      return;
+    }
+    setTimeout(wait, 200);
+  };
+  wait();
+}
+
+function cmdRestart(): void {
+  if (runningPid()) {
+    cmdStop();
+    setTimeout(cmdStart, 800);
+  } else {
+    cmdStart();
+  }
+}
+
+function cmdStatus(): void {
+  const pid = runningPid();
+  const cfg = existsSync(CONFIG_PATH) ? loadConfig().config : null;
+  console.log(bold('Servix'));
+  console.log(`  state:      ${pid ? green('running') + dim(` (pid ${pid})`) : yellow('stopped')}`);
+  console.log(`  config:     ${CONFIG_PATH}`);
+  console.log(`  version:    ${PKG_VERSION}`);
+  if (cfg) {
+    console.log(`  dashboard:  ${cyan(`http://localhost${cfg.wizard.path}`)}`);
+    console.log(`  domains:    ${(cfg.servers ?? []).length}`);
+    console.log(`  apps:       ${(cfg.applications ?? []).length}`);
+    console.log(`  password:   ${cfg.admin?.password_hash ? green('set') : yellow('not set')}`);
+  }
+}
+
+function cmdLogs(): void {
+  if (!existsSync(LOG_FILE)) {
+    console.log(dim('no log file yet - start Servix first'));
+    return;
+  }
+  const size = statSync(LOG_FILE).size;
+  const start = Math.max(0, size - 64 * 1024);
+  console.log(readFileSync(LOG_FILE).subarray(start).toString('utf8'));
+}
+
+function readDeployState(): Record<string, { containers?: { status: string }[] }> {
+  try {
+    const file = join(STATE_DIR, 'deploy-state.json');
+    if (!existsSync(file)) return {};
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function cmdLs(): void {
+  const cfg = loadCfg();
+  const servers = cfg.servers ?? [];
+  const apps = cfg.applications ?? [];
+
+  console.log(bold(`Domains (${servers.length})`));
+  if (servers.length === 0) {
+    console.log(dim('  none'));
+  } else {
+    for (const s of servers) {
+      const ssl = s.cloudflare?.enabled
+        ? s.cloudflare.proxy
+          ? 'cloudflare(proxy)'
+          : 'cloudflare(dns)'
+        : s.ssl || s.ssl_mode === 'letsencrypt'
+          ? "let's encrypt"
+          : 'http';
+      const target = (s.locations ?? [])
+        .map((l) => l.proxy_pass ?? l.app_id ?? l.root ?? '')
+        .filter(Boolean)
+        .join(', ');
+      console.log(`  ${cyan(String(s.server_name).padEnd(32))} ${dim(`:${s.listen}`)}  ${ssl}  ${dim(target)}`);
+    }
+  }
+
+  console.log('');
+  console.log(bold(`Apps (${apps.length})`));
+  if (apps.length === 0) {
+    console.log(dim('  none'));
+  } else {
+    const states = readDeployState();
+    for (const app of apps) {
+      const state = states[app.id];
+      const running = state?.containers?.filter((ct) => ct.status === 'running').length ?? 0;
+      const total = state?.containers?.length ?? 0;
+      const health =
+        running > 0 ? green(`${running}/${Math.max(total, app.replicas)} running`) : dim('stopped');
+      console.log(`  ${cyan(app.name.padEnd(24))} ${dim(`${app.repo}@${app.branch}`)}  ${health}`);
+    }
+  }
+}
+
+/**
+ * Read one line from stdin without echo when a TTY is attached, so the
+ * password never shows in the terminal or shell history.
+ */
+function readSecret(prompt: string): Promise<string> {
+  return new Promise((resolvePromise) => {
+    const input = stdin as NodeJS.ReadStream & { isRaw?: boolean; setRawMode?: (m: boolean) => void };
+    stdout.write(prompt);
+    if (!input.isTTY || !input.setRawMode) {
+      // Piped input (scripts/CI): read a line as-is.
+      const rl = createInterface({ input: stdin });
+      rl.once('line', (line) => {
+        rl.close();
+        resolvePromise(line.trim());
+      });
+      return;
+    }
+    input.setRawMode(true);
+    input.resume();
+    let value = '';
+    const onData = (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      for (const ch of text) {
+        if (ch === '\r' || ch === '\n') {
+          input.setRawMode?.(false);
+          input.pause();
+          input.removeListener('data', onData);
+          stdout.write('\n');
+          resolvePromise(value);
+          return;
+        }
+        if (ch === '\u0003') {
+          // Ctrl+C
+          input.setRawMode?.(false);
+          stdout.write('\n');
+          process.exit(130);
+        }
+        if (ch === '\u007f' || ch === '\b') {
+          if (value.length > 0) {
+            value = value.slice(0, -1);
+            stdout.write('\b \b');
+          }
+          continue;
+        }
+        value += ch;
+        stdout.write('*');
+      }
+    };
+    input.on('data', onData);
+  });
+}
+
+async function cmdRepass(): Promise<void> {
+  const cfg = loadCfg();
+  const first = await readSecret('New admin password: ');
+  if (first.length < 8) fail('password must be at least 8 characters');
+  const second = await readSecret('Confirm password: ');
+  if (first !== second) fail('passwords do not match');
+  cfg.admin = { ...cfg.admin, password_hash: bcrypt.hashSync(first, 12) };
+  saveConfig(cfg);
+  ok('Admin password updated');
+  if (runningPid()) {
+    console.log(dim('  The running server reads the config on each login, so no restart is needed.'));
+  }
+}
+
+function cmdConfig(args: string[]): void {
+  const sub = args[0] ?? 'path';
+  if (sub === 'path') {
+    console.log(CONFIG_PATH);
+    return;
+  }
+  if (sub === 'show') {
+    const cfg = loadCfg();
+    const masked: ServixConfig = JSON.parse(JSON.stringify(cfg));
+    if (masked.cloudflare?.api_token) masked.cloudflare.api_token = '***';
+    if (masked.webhook?.secret) masked.webhook.secret = '***';
+    if (masked.porkbun?.api_key) masked.porkbun.api_key = '***';
+    if (masked.porkbun?.secret_key) masked.porkbun.secret_key = '***';
+    console.log(JSON.stringify(masked, null, 2));
+    return;
+  }
+  if (sub === 'edit') {
+    const editor =
+      process.env.EDITOR || process.env.VISUAL || (process.platform === 'win32' ? 'notepad' : 'vi');
+    const child = spawn(editor, [CONFIG_PATH], { stdio: 'inherit' });
+    child.on('exit', (code) => {
+      if (code !== 0) fail(`editor exited with code ${code}`);
+      try {
+        const parsed = servixConfigSchema.safeParse(JSON.parse(readFileSync(CONFIG_PATH, 'utf8')));
+        if (!parsed.success) fail(`invalid config: ${parsed.error.issues[0]?.message ?? 'validation failed'}`);
+        ok('config saved and valid');
+      } catch (e: any) {
+        fail(`config is not valid JSON: ${e?.message}`);
+      }
+    });
+    return;
+  }
+  fail(`unknown "config" subcommand: ${sub} (use path|show|edit)`);
+}
+
+function cmdDomain(args: string[]): void {
+  const sub = args[0] ?? 'list';
+  const cfg = loadCfg();
+  if (sub === 'list') {
+    cmdLs();
+    return;
+  }
+  if (sub === 'rm') {
+    const name = String(args[1] ?? '').trim().toLowerCase();
+    if (!name) fail('usage: servix domain rm <domain>');
+    const before = cfg.servers.length;
+    cfg.servers = cfg.servers.filter((s) => String(s.server_name).trim().toLowerCase() !== name);
+    if (cfg.servers.length === before) fail(`${name} is not configured`);
+    saveConfig(cfg);
+    ok(`removed ${name} (DNS records were left untouched)`);
+    if (runningPid()) warn('restart the server to apply: servix restart');
+    return;
+  }
+  if (sub === 'add') {
+    const name = String(args[1] ?? '').trim().toLowerCase();
+    const target = String(args[2] ?? '').trim();
+    if (!name || !target) fail('usage: servix domain add <domain> <proxy_pass-url>');
+    if (cfg.servers.some((s) => String(s.server_name).trim().toLowerCase() === name)) {
+      fail(`${name} is already configured`);
+    }
+    cfg.servers.push({
+      server_name: name,
+      listen: 80,
+      ssl: false,
+      ssl_mode: 'none',
+      locations: [{ path: '/', proxy_pass: target, websocket: true }],
+    });
+    saveConfig(cfg);
+    ok(`added ${name} -> ${target}`);
+    if (runningPid()) warn('restart the server to apply: servix restart');
+    return;
+  }
+  fail(`unknown "domain" subcommand: ${sub} (use list|add|rm)`);
+}
+
+function cmdCheck(): void {
+  // Strip a UTF-8 BOM (Windows editors add one) before parsing.
+  const raw = readFileSync(CONFIG_PATH, 'utf8').replace(/^\uFEFF/, '');
+  const parsed = servixConfigSchema.safeParse(JSON.parse(raw));
+  if (!parsed.success) {
+    fail(`invalid config: ${parsed.error.issues[0]?.path.join('.')} - ${parsed.error.issues[0]?.message}`);
+  }
+  ok('servix.json is valid');
+}
+
+function usage(): void {
+  console.log(`${bold('Servix')} ${dim(`v${PKG_VERSION}`)} - web server / reverse proxy
+
+${bold('Usage')}  servix <command> [options]
+
+${bold('Service')}
+  start                 Start the server in the background
+  stop                  Stop the server gracefully
+  restart               Restart the server
+  status                Show running state, config path and counts
+  logs                  Print the last ~64 KB of the server log
+
+${bold('Manage')}
+  ls                    List domains and deployed apps with their state
+  repass                Change the admin password
+  check                 Validate servix.json
+  config path           Print the config file path
+  config show           Print the config (secrets masked)
+  config edit           Open the config in $EDITOR and validate it
+  domain list           List domains
+  domain add <d> <url>  Add a domain proxying to <url>
+  domain rm <d>         Remove a domain (DNS is left untouched)
+
+${bold('Other')}
+  version               Print the version
+  help                  Show this help
+
+${dim('Config:')} ${CONFIG_PATH}`);
+}
+
+async function main(): Promise<void> {
+  const [cmd, ...rest] = process.argv.slice(2);
+  switch (cmd) {
+    case 'start':
+      return cmdStart();
+    case 'stop':
+      return cmdStop();
+    case 'restart':
+      return cmdRestart();
+    case 'status':
+      return cmdStatus();
+    case 'logs':
+      return cmdLogs();
+    case 'ls':
+      return cmdLs();
+    case 'repass':
+      return cmdRepass();
+    case 'config':
+      return cmdConfig(rest);
+    case 'domain':
+      return cmdDomain(rest);
+    case 'check':
+      return cmdCheck();
+    case 'version':
+    case '--version':
+    case '-v':
+      console.log(PKG_VERSION);
+      return;
+    case 'help':
+    case '--help':
+    case '-h':
+    case undefined:
+      return usage();
+    default:
+      fail(`unknown command: ${cmd} (run "servix help")`);
+  }
+}
+
+main().catch((e) => fail(e?.message ?? String(e)));

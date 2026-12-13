@@ -55,6 +55,58 @@
 
 ## Quick Start
 
+### One-line install (Linux / macOS)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/drocketxx/Servix/main/install.sh | bash
+# or
+wget -qO- https://raw.githubusercontent.com/drocketxx/Servix/main/install.sh | bash
+```
+
+The script checks Node.js 22+, downloads Servix, installs dependencies, builds the
+server + dashboard, creates `servix.json`, adds a `servix` launcher to
+`~/.local/bin`, and (when run as root on Linux) installs and starts a systemd
+service.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SERVIX_VERSION` | `main` | Install a specific tag (`v0.1.0`) |
+| `SERVIX_DIR` | `~/.servix` | Install directory |
+| `SERVIX_BIN_DIR` | `~/.local/bin` | Where the `servix` launcher goes |
+| `SERVIX_NO_SERVICE` | unset | `1` skips the systemd unit |
+
+```bash
+# Pin a version and install elsewhere
+SERVIX_VERSION=v0.1.0 SERVIX_DIR=/opt/servix sudo -E bash -c \
+  'curl -fsSL https://raw.githubusercontent.com/drocketxx/Servix/main/install.sh | bash'
+```
+
+### One-line install (Windows)
+
+```powershell
+irm https://raw.githubusercontent.com/drocketxx/Servix/main/install.ps1 | iex
+```
+
+Installs to `%LOCALAPPDATA%\Servix`, builds everything, creates `servix.json` and
+adds a `servix` launcher to your user PATH (open a new terminal afterwards).
+
+```powershell
+# Pin a version / custom directory
+$env:SERVIX_VERSION = 'v0.1.0'
+$env:SERVIX_DIR = 'C:\servix'
+irm https://raw.githubusercontent.com/drocketxx/Servix/main/install.ps1 | iex
+```
+
+> **Ports 80/443** need root (Linux) or an elevated terminal (Windows). To try
+> Servix without privileges: `SERVIX_PORT=8080 SERVIX_HTTPS_PORT=8443 servix`.
+
+> **Security note:** piping a remote script into a shell runs it with your
+> permissions. Review it first: `curl -fsSL .../install.sh | less`, or download
+> and run it locally. The installers never touch an existing `servix.json`,
+> `certs/`, `.servix-state/` or `logs/`.
+
+### From source
+
 ```bash
 # Install
 npm install
@@ -72,6 +124,46 @@ npm run start
 
 > **Note**: The wizard UI at `/c0nfig` is served from `ui/dist/`, so run `npm run build` first (or `npm run dev:ui` for hot-reload during development).
 
+## CLI
+
+The installer puts a `servix` command on your PATH. It works on Windows, Linux
+and macOS and reads the same `servix.json` as the dashboard.
+
+```bash
+servix start                 # start the server in the background
+servix stop                  # stop it gracefully (10s, then force)
+servix restart
+servix status                # running state, config path, domain/app counts
+servix logs                  # last ~64 KB of the server log
+
+servix ls                    # domains + deployed apps with their state
+servix repass                # change the admin password (input is hidden)
+servix check                 # validate servix.json
+
+servix config path           # print the config file path
+servix config show           # print the config with secrets masked
+servix config edit           # open it in $EDITOR and validate on save
+
+servix domain list
+servix domain add app.example.com http://127.0.0.1:3000
+servix domain rm app.example.com   # DNS records are left untouched
+```
+
+Run it from a source checkout with `npm run cli -- <command>`.
+
+The CLI keeps its state next to the config:
+
+| File | Purpose |
+|---|---|
+| `.servix-state/servix.pid` | PID of the background server started by `servix start` |
+| `.servix-state/servix.log` | stdout/stderr of that server (see `servix logs`) |
+| `.servix-state/deploy-state.json` | container state per app (read by `servix ls`) |
+
+> When Servix is installed as a **systemd service** (Linux, root install), use
+> `systemctl start|stop|status servix` — `servix start` is for the
+> foreground/background CLI mode and refuses to start a second instance only
+> when it owns the PID file.
+
 ## Configuration
 
 Config is stored in `servix.json` (next to the server working directory).
@@ -80,6 +172,7 @@ Config is stored in `servix.json` (next to the server working directory).
 {
   "admin": { "password_hash": "$2b$12$..." },
   "cloudflare": { "api_token": "..." },
+  "porkbun": { "api_key": "...", "secret_key": "..." },
   "wizard": { "path": "/c0nfig" },
   "dashboard": { "retention_hours": 24 },
   "servers": [
@@ -106,6 +199,24 @@ Config is stored in `servix.json` (next to the server working directory).
   ]
 }
 ```
+
+### Porkbun (DNS provider)
+
+Connect Porkbun in **General Settings** (API key + secret key from
+[porkbun.com/account/api](https://porkbun.com/account/api)). Both values are
+encrypted at rest with AES-256-GCM, like the Cloudflare token.
+
+With Porkbun connected:
+
+| Domain SSL mode | What Servix does at Porkbun |
+|---|---|
+| **Cloudflare (proxy + SSL)** | Points the domain's nameservers at the Cloudflare zone (`POST /domain/updateNs`) |
+| **Let's Encrypt** | Creates/updates an A record to the server's public IP — at Porkbun, or at Cloudflare in **DNS-only (grey cloud)** mode when the nameservers already point at Cloudflare, so the certificate can be issued |
+| **No SSL** | No DNS change |
+
+The **Select** button next to *Add Domain* lists every domain in the Porkbun
+account so you can pick one instead of typing it. Removing a domain from Servix
+never touches DNS or nameservers.
 
 ## Environment Variables
 

@@ -1,0 +1,134 @@
+﻿# Servix installer (Windows)
+#
+#   irm https://raw.githubusercontent.com/drocketxx/Servix/main/install.ps1 | iex
+#
+# Environment overrides:
+#   $env:SERVIX_VERSION = 'v0.1.0'      # install a specific tag (default: main)
+#   $env:SERVIX_DIR     = 'C:\servix'   # install directory
+#
+#Requires -Version 5.1
+[CmdletBinding()]
+param(
+  [string]$Version = $(if ($env:SERVIX_VERSION) { $env:SERVIX_VERSION } else { 'main' }),
+  [string]$InstallDir = $(if ($env:SERVIX_DIR) { $env:SERVIX_DIR } else { Join-Path $env:LOCALAPPDATA 'Servix' })
+)
+
+$ErrorActionPreference = 'Stop'
+# Native tools (npm/node) write warnings to stderr; that must not abort the install.
+$PSNativeCommandUseErrorActionPreference = $false
+$ProgressPreference = 'SilentlyContinue'
+
+$Repo = 'drocketxx/Servix'
+$NodeMinMajor = 22
+
+function Write-Info($message) { Write-Host "==> $message" -ForegroundColor Cyan }
+function Write-Ok($message) { Write-Host " OK  $message" -ForegroundColor Green }
+function Write-Warn2($message) { Write-Host "  !  $message" -ForegroundColor Yellow }
+function Stop-WithError($message) { Write-Host "  x  $message" -ForegroundColor Red; exit 1 }
+
+# --- requirements ------------------------------------------------------------
+$node = Get-Command node -ErrorAction SilentlyContinue
+if (-not $node) {
+  Stop-WithError 'Node.js 22+ is required. Install it with: winget install OpenJS.NodeJS.LTS'
+}
+$nodeVersion = (& node -p 'process.versions.node')
+$nodeMajor = [int]($nodeVersion.Split('.')[0])
+if ($nodeMajor -lt $NodeMinMajor) {
+  Stop-WithError "Node.js $NodeMinMajor+ required (found v$nodeVersion). Upgrade with: winget upgrade OpenJS.NodeJS.LTS"
+}
+$npm = Get-Command npm -ErrorAction SilentlyContinue
+if (-not $npm) { Stop-WithError 'npm was not found next to Node.js' }
+Write-Ok "Node.js v$nodeVersion"
+
+# --- download ----------------------------------------------------------------
+$temp = Join-Path $env:TEMP ("servix-install-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $temp | Out-Null
+try {
+  $archiveUrl = if ($Version -eq 'main') {
+    "https://github.com/$Repo/archive/refs/heads/main.zip"
+  } else {
+    "https://github.com/$Repo/archive/refs/tags/$Version.zip"
+  }
+  Write-Info "Downloading Servix ($Version)..."
+  $zip = Join-Path $temp 'servix.zip'
+  Invoke-WebRequest -Uri $archiveUrl -OutFile $zip -UseBasicParsing
+
+  Write-Info 'Extracting...'
+  Expand-Archive -Path $zip -DestinationPath $temp -Force
+  $srcDir = Get-ChildItem $temp -Directory | Where-Object { $_.Name -like 'Servix-*' } | Select-Object -First 1
+  if (-not $srcDir) { Stop-WithError 'Unexpected archive layout' }
+
+  # --- install ---------------------------------------------------------------
+  New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+  Write-Info "Installing to $InstallDir..."
+  # Keep an existing config and runtime state; replace only the code.
+  $keep = @('servix.json', '.servix-state', 'certs', '.acme', 'logs', 'node_modules')
+  Get-ChildItem $srcDir.FullName | ForEach-Object {
+    if ($keep -contains $_.Name) { return }
+    $target = Join-Path $InstallDir $_.Name
+    if (Test-Path $target) { Remove-Item $target -Recurse -Force }
+    Copy-Item $_.FullName -Destination $target -Recurse -Force
+  }
+
+  Push-Location $InstallDir
+  try {
+    Write-Info 'Installing dependencies (this can take a minute)...'
+    $null = & cmd /c 'npm ci --no-audit --no-fund 2>nul'
+    if ($LASTEXITCODE -ne 0) { $null = & cmd /c 'npm install --no-audit --no-fund' }
+
+    Write-Info 'Building server + dashboard...'
+    $null = & cmd /c 'npm run build'
+    if ($LASTEXITCODE -ne 0) { Stop-WithError 'Build failed - run "npm run build" in the install folder to see the error' }
+  } finally {
+    Pop-Location
+  }
+  Write-Ok 'Servix built'
+
+  # --- first-run config ------------------------------------------------------
+  $configPath = Join-Path $InstallDir 'servix.json'
+  if (-not (Test-Path $configPath)) {
+    @'
+{
+  "wizard": { "path": "/c0nfig" },
+  "dashboard": { "retention_hours": 24 },
+  "servers": []
+}
+'@ | Set-Content -Path $configPath -Encoding utf8
+    Write-Ok 'Created servix.json'
+  } else {
+    Write-Ok 'Kept existing servix.json'
+  }
+
+  # --- launcher --------------------------------------------------------------
+  $binDir = Join-Path $env:LOCALAPPDATA 'Servix\bin'
+  New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+  $launcher = Join-Path $binDir 'servix.cmd'
+  $launcherBody = @(
+    '@echo off',
+    "REM Servix launcher - the CLI lives in the install directory",
+    "if not defined SERVIX_CONFIG set `"SERVIX_CONFIG=$InstallDir\servix.json`"",
+    "node `"$InstallDir\server\dist\cli\index.js`" %*"
+  ) -join "`r`n"
+  Set-Content -Path $launcher -Value $launcherBody -Encoding ascii
+  Write-Ok "Installed launcher: $launcher"
+
+  $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+  if ($userPath -notlike "*$binDir*") {
+    [Environment]::SetEnvironmentVariable('Path', "$userPath;$binDir", 'User')
+    Write-Warn2 "Added $binDir to your PATH - open a new terminal to use 'servix'"
+  }
+
+  # --- done ------------------------------------------------------------------
+  Write-Host ''
+  Write-Host 'Servix is installed' -ForegroundColor Green
+  Write-Host ''
+  Write-Host "  Start:     servix" -ForegroundColor Cyan
+  Write-Host '  Dashboard: http://localhost/c0nfig (set the admin password on first run)' -ForegroundColor Cyan
+  Write-Host "  Config:    $configPath"
+  Write-Host ''
+  Write-Host '  Tip: ports 80/443 may need an elevated terminal (Run as Administrator).'
+  Write-Host '       Use $env:SERVIX_PORT=8080 to test without elevation.'
+  Write-Host ''
+} finally {
+  Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue
+}
