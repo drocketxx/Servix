@@ -149,12 +149,11 @@ try {
   $lanIp = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '127.*' -and $_.PrefixOrigin -ne 'WellKnown' } | Select-Object -First 1).IPAddress
   $portLabel = if ($port -eq 80) { '' } else { ":$port" }
   $lanUrl = "http://$($(if ($lanIp) { $lanIp } else { 'localhost' }))$portLabel$wizardPath"
-  $started = $false
-  try {
-    & node $cli start | Out-Null
-    $started = $true
-  } catch {
-    Write-Warn2 'Could not start automatically. Run "servix start" from an elevated terminal.'
+  $startOutput = & node $cli start 2>&1
+  $started = ($LASTEXITCODE -eq 0)
+  if (-not $started) {
+    $startOutput | ForEach-Object { Write-Host $_ }
+    Write-Warn2 'Could not start automatically (port in use or needs an elevated terminal).'
   }
   if ($started) {
     $ready = $false

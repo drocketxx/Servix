@@ -198,7 +198,7 @@ if "$BIN_DIR/servix" start >/dev/null 2>&1; then
   done
   if [ "$READY" -eq 1 ]; then ok "Servix is running"; else warn "Server did not answer yet - check: servix logs"; fi
 else
-  warn "Could not start automatically (ports 80/443 need root). Run: sudo servix start"
+  warn "Could not start automatically - port $PORT is in use or needs root. Run: sudo servix start"
 fi
 
 # --- dashboard URL -----------------------------------------------------------

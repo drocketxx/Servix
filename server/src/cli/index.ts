@@ -14,6 +14,7 @@
  * whether or not the server is running.
  */
 import { spawn } from 'node:child_process';
+import { createConnection } from 'node:net';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, openSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -92,13 +93,59 @@ function loadCfg(): ServixConfig {
 }
 
 // --- commands ----------------------------------------------------------------
-function cmdStart(): void {
+
+/**
+ * True when something already listens on `port`.
+ *
+ * Connects to the port instead of binding it: on Windows a host supports
+ * SO_REUSEADDR semantics, so a second listener would succeed even when the
+ * port is taken.
+ */
+function portInUse(port: number): Promise<boolean> {
+  return new Promise((resolvePromise) => {
+    const socket = createConnection({ host: '127.0.0.1', port });
+    const done = (busy: boolean) => {
+      socket.destroy();
+      resolvePromise(busy);
+    };
+    socket.setTimeout(1500);
+    socket.once('connect', () => done(true));
+    socket.once('timeout', () => done(false));
+    socket.once('error', () => done(false));
+  });
+}
+
+/** The server process already running for this config (tracked or not). */
+async function findRunningServer(cfg: ServixConfig): Promise<number | null> {
+  const tracked = runningPid();
+  if (tracked) return tracked;
+  const ports = [Number(process.env.SERVIX_PORT ?? 80), Number(process.env.SERVIX_HTTPS_PORT ?? 443)];
+  for (const port of ports) {
+    if (await portInUse(port)) return -1; // running, but not started by this CLI
+  }
+  return null;
+}
+
+async function cmdStart(): Promise<void> {
   const pid = runningPid();
   if (pid) {
     ok(`Servix is already running (pid ${pid})`);
     return;
   }
   const cfg = loadCfg();
+  // Refuse to start a second instance: the ports are already taken by another
+  // Servix (or any other process), which would otherwise fail silently in the
+  // background log.
+  const httpPort = Number(process.env.SERVIX_PORT ?? 80);
+  const httpsPort = Number(process.env.SERVIX_HTTPS_PORT ?? 443);
+  for (const port of [httpPort, httpsPort]) {
+    if (await portInUse(port)) {
+      fail(
+        `port ${port} is already in use - Servix may already be running (systemd: "systemctl status servix"). ` +
+          `Use "servix status" to check, or set SERVIX_PORT/SERVIX_HTTPS_PORT to use different ports.`,
+      );
+    }
+  }
   mkdirSync(STATE_DIR, { recursive: true });
   const out = openSync(LOG_FILE, 'a');
   // Prefer the Node runtime bundled by the installer so the server keeps
@@ -151,20 +198,35 @@ function cmdStop(): void {
   wait();
 }
 
-function cmdRestart(): void {
+async function cmdRestart(): Promise<void> {
   if (runningPid()) {
     cmdStop();
-    setTimeout(cmdStart, 800);
+    setTimeout(() => { void cmdStart(); }, 800);
   } else {
-    cmdStart();
+    await cmdStart();
   }
 }
 
-function cmdStatus(): void {
+async function cmdStatus(): Promise<void> {
   const pid = runningPid();
   const cfg = existsSync(CONFIG_PATH) ? loadConfig().config : null;
+  const httpPort = Number(process.env.SERVIX_PORT ?? 80);
+  const httpsPort = Number(process.env.SERVIX_HTTPS_PORT ?? 443);
+  // Detect an instance that is not tracked by this CLI (e.g. systemd).
+  const busy: number[] = [];
+  if (!pid) {
+    for (const port of [httpPort, httpsPort]) {
+      if (await portInUse(port)) busy.push(port);
+    }
+  }
   console.log(bold('Servix'));
-  console.log(`  state:      ${pid ? green('running') + dim(` (pid ${pid})`) : yellow('stopped')}`);
+  if (pid) {
+    console.log(`  state:      ${green('running')} ${dim(`(pid ${pid})`)}`);
+  } else if (busy.length > 0) {
+    console.log(`  state:      ${green('running')} ${dim(`(not started by this CLI - port ${busy.join(', ')} in use)`)}`);
+  } else {
+    console.log(`  state:      ${yellow('stopped')}`);
+  }
   console.log(`  config:     ${CONFIG_PATH}`);
   console.log(`  version:    ${PKG_VERSION}`);
   if (cfg) {
