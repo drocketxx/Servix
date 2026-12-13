@@ -580,11 +580,17 @@ async function cmdUpdate(args: string[]): Promise<void> {
         });
         return;
       }
-      const bundledNpm = join(INSTALL_ROOT, 'runtime', 'bin', 'npm');
-      const npmBin = existsSync(bundledNpm) ? bundledNpm : 'npm';
+      // npm ships as runtime/bin/npm (tarball) or runtime/npm (copied layout).
+      const npmCandidates = [
+        join(INSTALL_ROOT, 'runtime', 'bin', 'npm'),
+        join(INSTALL_ROOT, 'runtime', 'npm'),
+      ];
+      const bundledNpm = npmCandidates.find((p) => existsSync(p));
+      const npmBin = bundledNpm ?? 'npm';
       const env = { ...process.env };
-      if (existsSync(bundledNpm)) {
-        env.PATH = `${join(INSTALL_ROOT, 'runtime', 'bin')}:${env.PATH ?? ''}`;
+      if (bundledNpm) {
+        const nodeDir = dirname(bundledNpm);
+        env.PATH = `${nodeDir}:${env.PATH ?? ''}`;
       }
       execFileSync(npmBin, args, { cwd: INSTALL_ROOT, stdio: 'inherit', env });
     };
