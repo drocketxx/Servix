@@ -211,6 +211,8 @@ async function stopEverything(): Promise<'systemd' | 'cli'> {
   if (process.platform === 'linux' && process.getuid?.() === 0) {
     const { execFileSync } = await import('node:child_process');
     try {
+      // Verify the unit exists before handing control to systemd.
+      execFileSync('systemctl', ['cat', 'servix.service'], { stdio: 'ignore' });
       execFileSync('systemctl', ['stop', 'servix.service'], { stdio: 'ignore' });
       // systemd is authoritative here; do not start a second instance.
       return 'systemd' as const;
