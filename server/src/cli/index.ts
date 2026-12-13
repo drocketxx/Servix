@@ -14,6 +14,7 @@
  * whether or not the server is running.
  */
 import { spawn } from 'node:child_process';
+import { randomInt } from 'node:crypto';
 import { createConnection } from 'node:net';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, openSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -372,21 +373,43 @@ function readSecret(prompt: string): Promise<string> {
     input.on('data', onData);
   });
 }
+/** A readable but strong random password (no ambiguous characters). */
+function generatePassword(length = 16): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*';
+  let out = '';
+  for (let i = 0; i < length; i++) out += alphabet[randomInt(alphabet.length)];
+  return out;
+}
 
-async function cmdRepass(): Promise<void> {
+/** Hash and persist a new admin password. */
+function setAdminPassword(password: string): void {
   const cfg = loadCfg();
+  cfg.admin = { ...cfg.admin, password_hash: bcrypt.hashSync(password, 12) };
+  saveConfig(cfg);
+}
+
+async function cmdRepass(args: string[] = []): Promise<void> {
+  if (args.includes('--generate') || args.includes('-g')) {
+    const password = generatePassword();
+    setAdminPassword(password);
+    ok('Admin password reset');
+    console.log('');
+    console.log(`  Username: ${bold('admin')}`);
+    console.log(`  Password: ${bold(cyan(password))}`);
+    console.log('');
+    console.log(dim('  Save it now - it will not be shown again. Log in at the dashboard.'));
+    return;
+  }
   const first = await readSecret('New admin password: ');
   if (first.length < 8) fail('password must be at least 8 characters');
   const second = await readSecret('Confirm password: ');
   if (first !== second) fail('passwords do not match');
-  cfg.admin = { ...cfg.admin, password_hash: bcrypt.hashSync(first, 12) };
-  saveConfig(cfg);
+  setAdminPassword(first);
   ok('Admin password updated');
   if (runningPid()) {
     console.log(dim('  The running server reads the config on each login, so no restart is needed.'));
   }
 }
-
 function cmdConfig(args: string[]): void {
   const sub = args[0] ?? 'path';
   if (sub === 'path') {
@@ -597,7 +620,7 @@ ${bold('Service')}
 
 ${bold('Manage')}
   ls                    List domains and deployed apps with their state
-  repass                Change the admin password
+  repass [--generate]   Change the admin password (--generate prints a random one)
   check                 Validate servix.json
   config path           Print the config file path
   config show           Print the config (secrets masked)
@@ -631,7 +654,7 @@ async function main(): Promise<void> {
     case 'ls':
       return cmdLs();
     case 'repass':
-      return cmdRepass();
+      return cmdRepass(rest);
     case 'config':
       return cmdConfig(rest);
     case 'domain':

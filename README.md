@@ -140,6 +140,7 @@ servix update --check        # only report whether an update is available
 
 servix ls                    # domains + deployed apps with their state
 servix repass                # change the admin password (input is hidden)
+servix repass --generate     # reset it to a random password and print it
 servix check                 # validate servix.json
 
 servix config path           # print the config file path

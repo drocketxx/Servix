@@ -137,6 +137,34 @@ try {
     Write-Ok "Added $binDir to your PATH"
   }
 
+  # --- admin password ---------------------------------------------------------
+  # Generate a first password so the dashboard is usable immediately.
+  $adminPassword = ''
+  if ($env:SERVIX_NO_PASSWORD -ne '1') {
+    Add-Type -AssemblyName System.Security
+    $alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#%^&*'
+    $bytes = New-Object byte[] 16
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $rng.GetBytes($bytes)
+    $rng.Dispose()
+    $adminPassword = -join ($bytes | ForEach-Object { $alphabet[$_ % $alphabet.Length] })
+    $env:SERVIX_NEW_PASSWORD = $adminPassword
+    $hashScript = Join-Path $temp 'hash-password.cjs'
+    @'
+const bcrypt = require(process.argv[2]);
+console.log(bcrypt.hashSync(process.env.SERVIX_NEW_PASSWORD, 12));
+'@ | Set-Content -Path $hashScript -Encoding ascii
+    $hash = & node $hashScript (Join-Path $InstallDir 'node_modules\bcryptjs') 2>$null
+    Remove-Item Env:SERVIX_NEW_PASSWORD -ErrorAction SilentlyContinue
+    if ($LASTEXITCODE -eq 0 -and $hash) {
+      $cfg = Get-Content $configPath -Raw | ConvertFrom-Json
+      $cfg | Add-Member -NotePropertyName admin -NotePropertyValue ([pscustomobject]@{ password_hash = "$hash".Trim() }) -Force
+      $cfg | ConvertTo-Json -Depth 10 | Set-Content -Path $configPath -Encoding utf8
+    } else {
+      $adminPassword = ''
+    }
+  }
+
   # --- make the command usable in this session -------------------------------
   # Windows does not refresh PATH in an open terminal, so add it here too.
   if (($env:Path -split ';') -notcontains $binDir) { $env:Path = "$binDir;$env:Path" }
@@ -172,15 +200,23 @@ try {
   Write-Host ''
   Write-Host 'Servix is installed and running' -ForegroundColor Green
   Write-Host ''
+  if ($adminPassword) {
+    Write-Host "  Login:     admin / $adminPassword" -ForegroundColor Cyan
+    Write-Host '             (save it now - it is not shown again)'
+    Write-Host '             Forgot it?  servix repass --generate'
+  } else {
+    Write-Host '  Login:     set the admin password on first visit' -ForegroundColor Cyan
+    Write-Host '             Set or reset it later with: servix repass --generate'
+  }
   Write-Host "  Dashboard: $lanUrl" -ForegroundColor Cyan
-  Write-Host '             (set the admin password on first run)'
   Write-Host "  Config:    $configPath"
   Write-Host ''
-  Write-Host '  Commands:  servix status | logs | stop | restart | update' -ForegroundColor Cyan
+  Write-Host '  Commands:  servix status | logs | stop | restart | update | repass' -ForegroundColor Cyan
   Write-Host '  Tip: ports 80/443 need an elevated terminal (Run as Administrator).'
   Write-Host '       Use $env:SERVIX_PORT=8080 before installing to try without elevation.'
   Write-Host ''
   # Open the dashboard in the default browser (best effort).
+  try { Start-Process "http://localhost:$port$wizardPath" } catch { }
   try { Start-Process "http://localhost:$port$wizardPath" } catch { }
 } finally {
   Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue

@@ -187,6 +187,20 @@ UNIT
   fi
 fi
 
+# --- admin password ----------------------------------------------------------
+# Generate a first password so the dashboard is usable immediately.
+ADMIN_PASSWORD=""
+if [ "${SERVIX_NO_PASSWORD:-0}" != "1" ]; then
+  ADMIN_PASSWORD="$("$BUNDLED_NODE" -e "const c=require('crypto');const a='ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#%^&*';let o='';for(let i=0;i<16;i++)o+=a[c.randomInt(a.length)];console.log(o)")"
+fi
+
+# Hash it into servix.json (bcrypt, same as the dashboard).
+if [ -n "$ADMIN_PASSWORD" ]; then
+  export SERVIX_NEW_PASSWORD="$ADMIN_PASSWORD"
+  SERVIX_CONFIG="$INSTALL_DIR/servix.json" "$BUNDLED_NODE" -e "const fs=require('fs');const bcrypt=require('$INSTALL_DIR/node_modules/bcryptjs');const p=process.env.SERVIX_NEW_PASSWORD;const f=process.env.SERVIX_CONFIG;const c=JSON.parse(fs.readFileSync(f,'utf8'));c.admin={...(c.admin||{}),password_hash:bcrypt.hashSync(p,12)};fs.writeFileSync(f,JSON.stringify(c,null,2));" 2>/dev/null || true
+  unset SERVIX_NEW_PASSWORD
+fi
+
 # --- start -------------------------------------------------------------------
 # Start in the background and wait for the API to answer (best effort).
 PORT="${SERVIX_PORT:-80}"
@@ -209,14 +223,26 @@ PUBLIC_IP="$(curl -fsS --max-time 3 https://api.ipify.org 2>/dev/null || true)"
 PORT_LABEL="$PORT"; [ "$PORT" = "80" ] && PORT_LABEL=""
 LAN_URL="http://${LAN_IP:-localhost}${PORT_LABEL}${WIZARD_PATH}"
 PUBLIC_URL="http://${PUBLIC_IP:-<server-ip>}${PORT_LABEL}${WIZARD_PATH}"
+
 # --- done --------------------------------------------------------------------
 printf '\n%s%sServix is installed%s\n\n' "$BOLD" "$GREEN" "$RESET"
-printf '  Dashboard: %s%s%s\n' "$CYAN" "$LAN_URL" "$RESET"
-printf '             %s%s%s\n' "$CYAN" "$PUBLIC_URL" "$RESET"
-printf '             (set the admin password on first run)\n'
+if [ -n "$ADMIN_PASSWORD" ]; then
+  printf '  %sLogin%s   username %sadmin%s  password %s%s%s\n' "$BOLD" "$RESET" "$CYAN" "$RESET" "$BOLD" "$ADMIN_PASSWORD" "$RESET"
+  printf '          %s(save it now - it is not shown again)%s\n' "$DIM" "$RESET"
+  printf '          %sForgot it?  servix repass --generate%s\n' "$DIM" "$RESET"
+else
+  printf '  %sLogin%s   set the admin password on first visit\n' "$BOLD" "$RESET"
+  printf '          %sSet or reset it later with: servix repass --generate%s\n' "$DIM" "$RESET"
+fi
+if [ "$LAN_URL" = "$PUBLIC_URL" ]; then
+  printf '  Dashboard: %s%s%s\n' "$CYAN" "$LAN_URL" "$RESET"
+else
+  printf '  Dashboard: %s%s%s\n' "$CYAN" "$LAN_URL" "$RESET"
+  printf '             %s%s%s\n' "$CYAN" "$PUBLIC_URL" "$RESET"
+fi
 printf '  Local:     %shttp://localhost%s%s%s\n' "$DIM" "$PORT_LABEL" "$WIZARD_PATH" "$RESET"
 printf '  Config:    %s%s/servix.json%s\n' "$DIM" "$INSTALL_DIR" "$RESET"
 printf '  Node:      %s%s%s (bundled)\n' "$DIM" "$BUNDLED_NODE" "$RESET"
-printf '  Commands:  %sservix status | logs | stop | restart | update%s\n\n' "$CYAN" "$RESET"
+printf '  Commands:  %sservix status | logs | stop | restart | update | repass%s\n\n' "$CYAN" "$RESET"
 printf '  Tip: ports 80/443 need root (or CAP_NET_BIND_SERVICE).\n'
 printf '       Use SERVIX_PORT=8080 SERVIX_HTTPS_PORT=8443 to test without root.\n\n'
