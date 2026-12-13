@@ -2,7 +2,7 @@ import express, { type Request, type Response } from 'express';
 import helmet from 'helmet';
 import { X509Certificate, randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import type { ServixConfig } from '../config/types.ts';
-import { saveConfig } from '../config/load.ts';
+import { saveConfig, loadConfig } from '../config/load.ts';
 import { servixConfigSchema } from '../config/schema.ts';
 import { hashPassword, verifyPassword, signToken, verifyToken, extractBearer, isPasswordSet } from './auth.ts';
 import { RequestLogStore } from '../dashboard/store.ts';
@@ -367,9 +367,18 @@ export function createWizardApp(state: WizardState) {
   // Status (public — tells UI whether password is set)
   app.get('/api/status', (_req, res) => {
     const cfg = getConfig();
+    // Read the password hash from disk as well: `servix repass` (and the
+    // installer) write servix.json directly, and the running process may not
+    // have reloaded it yet.
+    let onDisk: ServixConfig | null = null;
+    try {
+      onDisk = loadConfig().config;
+    } catch {
+      onDisk = null;
+    }
     res.json({
-      passwordSet: isPasswordSet(cfg),
-      configured: cfg.servers.length > 0,
+      passwordSet: isPasswordSet(cfg) || (onDisk ? isPasswordSet(onDisk) : false),
+      configured: cfg.servers.length > 0 || (onDisk?.servers?.length ?? 0) > 0,
       wizardPath: cfg.wizard.path,
     });
   });
