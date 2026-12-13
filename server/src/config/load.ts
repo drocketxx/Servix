@@ -71,6 +71,20 @@ export function loadConfig(cwd: string = process.cwd()): LoadResult {
     }
   }
 
+  // Decrypt the Porkbun API credentials for in-memory use
+  if (config.porkbun) {
+    for (const field of ['api_key', 'secret_key'] as const) {
+      const value = config.porkbun[field];
+      if (value && isEncrypted(value)) {
+        try {
+          config.porkbun[field] = decryptSecret(value);
+        } catch {
+          // Leave as-is if decryption fails
+        }
+      }
+    }
+  }
+
   return { config, exists: true };
 }
 
@@ -86,6 +100,16 @@ export function saveConfig(config: ServixConfig, cwd: string = process.cwd()): v
   // Encrypt the GitHub webhook secret before persisting (idempotent)
   if (toPersist.webhook?.secret && !isEncrypted(toPersist.webhook.secret)) {
     toPersist.webhook = { ...toPersist.webhook, secret: encryptSecret(toPersist.webhook.secret) };
+  }
+
+  // Encrypt the Porkbun API credentials before persisting (idempotent)
+  if (toPersist.porkbun) {
+    const porkbun = { ...toPersist.porkbun };
+    for (const field of ['api_key', 'secret_key'] as const) {
+      const value = porkbun[field];
+      if (value && !isEncrypted(value)) porkbun[field] = encryptSecret(value);
+    }
+    toPersist.porkbun = porkbun;
   }
   // Drop webhook keys that no longer exist (removed branch filters) so they
   // never get written back to disk.

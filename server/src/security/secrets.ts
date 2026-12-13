@@ -36,6 +36,17 @@ export function loadRuntimeSecrets(): RuntimeSecrets {
     csrfSecret: process.env.SERVIX_CSRF_SECRET ?? '',
   };
 
+  if (fromEnv.masterKey) {
+    // A weak/placeholder master key would let anyone who obtains servix.json
+    // brute-force the encrypted GitHub / Cloudflare tokens — refuse to start.
+    const check = validateMasterKey(fromEnv.masterKey);
+    if (!check.ok) {
+      throw new Error(
+        `${check.error}. Generate one with: node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`,
+      );
+    }
+  }
+
   if (fromEnv.masterKey && fromEnv.jwtSecret) {
     return { ...fromEnv, csrfSecret: fromEnv.csrfSecret || fromEnv.jwtSecret };
   }
@@ -106,13 +117,44 @@ export function getCsrfSecret(): string {
   return process.env.SERVIX_CSRF_SECRET || currentSecrets().csrfSecret;
 }
 
+/** Minimum length for a passphrase master key (when not 64 hex chars). */
+export const MIN_PASSPHRASE_LENGTH = 32;
+
+/** Values shipped in `.env.example` / docs — never valid as real secrets. */
+const PLACEHOLDER_PATTERN = /^(change-me|changeme|replace-me|your-|example|secret|password|test)/i;
+
+/**
+ * Validate a master key before it is used to encrypt secrets.
+ * Accepts 64 hex characters (32 raw bytes) or a passphrase of at least
+ * {@link MIN_PASSPHRASE_LENGTH} characters. Placeholder values are rejected so
+ * copying `.env.example` cannot silently produce a shared, guessable key.
+ */
+export function validateMasterKey(raw: string): { ok: true } | { ok: false; error: string } {
+  if (!raw) return { ok: false, error: 'SERVIX_MASTER_KEY is empty' };
+  if (PLACEHOLDER_PATTERN.test(raw.trim())) {
+    return { ok: false, error: 'SERVIX_MASTER_KEY is still the example placeholder — generate a real key' };
+  }
+  if (/^[a-f0-9]{64}$/i.test(raw)) return { ok: true };
+  if (raw.length < MIN_PASSPHRASE_LENGTH) {
+    return {
+      ok: false,
+      error:
+        `SERVIX_MASTER_KEY must be 64 hex characters or a passphrase of at least ` +
+        `${MIN_PASSPHRASE_LENGTH} characters (got ${raw.length})`,
+    };
+  }
+  return { ok: true };
+}
+
 /**
  * Derive the AES-256 key from the master secret. Accepts either 64 hex chars
- * (32 raw bytes) or an arbitrary passphrase (hashed with scrypt).
+ * (32 raw bytes) or a passphrase of sufficient length (hashed with scrypt).
  */
 function getKey(): Buffer {
   const raw = currentSecrets().masterKey;
   if (/^[a-f0-9]{64}$/i.test(raw)) return Buffer.from(raw, 'hex');
+  const check = validateMasterKey(raw);
+  if (!check.ok) throw new Error(check.error);
   return scryptSync(raw, 'servix-master-key', 32);
 }
 

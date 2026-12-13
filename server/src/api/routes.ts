@@ -37,8 +37,16 @@ function listWindowsDrives(): string[] {
 export function createApiRoutes(state: ApiState) {
   const router = express.Router();
 
-  function requireAuth(req: Request, res: Response, next: () => void) {
-    const token = extractBearer(req.headers.authorization);
+  /**
+   * Admin-only guard. These routes browse the filesystem / scan the network /
+   * rewrite server entries, so they require the dashboard session — either the
+   * HttpOnly session cookie or a Bearer JWT. API keys (even with `deploy`) are
+   * rejected here.
+   */
+  function requireAdmin(req: Request, res: Response, next: () => void) {
+    // `req.cookies` is attached by the wizard app before this router runs.
+    const cookieToken = (req as any).cookies?.servix_session as string | undefined;
+    const token = extractBearer(req.headers.authorization) || cookieToken || '';
     if (!token || !verifyToken(token)) {
       res.status(401).json({ error: 'Unauthorized' });
       return;
@@ -47,12 +55,12 @@ export function createApiRoutes(state: ApiState) {
   }
 
   // Discover services (auto-discovery)
-  router.get('/discovery', requireAuth, (_req, res) => {
+  router.get('/discovery', requireAdmin, (_req, res) => {
     res.json(discoverServices());
   });
 
   // List directories for the folder picker
-  router.get('/browse', requireAuth, (req, res) => {
+  router.get('/browse', requireAdmin, (req, res) => {
     const os = platform();
     const requested = typeof req.query.path === 'string' ? req.query.path : '';
     let target: string;
@@ -94,7 +102,7 @@ export function createApiRoutes(state: ApiState) {
   });
 
   // Scan open ports (for reverse proxy suggestions)
-  router.get('/scan-ports', requireAuth, async (_req, res) => {
+  router.get('/scan-ports', requireAdmin, async (_req, res) => {
     const own = Number(process.env.SERVIX_PORT ?? 80);
     // Common app/dev/web ports worth suggesting
     const candidates = [
@@ -167,7 +175,7 @@ export function createApiRoutes(state: ApiState) {
   }
 
   // Scan the local network for open ports on other hosts (LAN scan)
-  router.get('/scan-lan', requireAuth, async (_req, res) => {
+  router.get('/scan-lan', requireAdmin, async (_req, res) => {
     const own = Number(process.env.SERVIX_PORT ?? 80);
     const ports = [80, 443, 3000, 5000, 8000, 8080, 8081, 8443, 8888, 9000].filter((p) => p !== own);
 
@@ -218,12 +226,12 @@ export function createApiRoutes(state: ApiState) {
   });
 
   // List servers
-  router.get('/servers', requireAuth, (_req, res) => {
+  router.get('/servers', requireAdmin, (_req, res) => {
     res.json(state.getConfig().servers);
   });
 
   // Add a server
-  router.post('/servers', requireAuth, (req, res) => {
+  router.post('/servers', requireAdmin, (req, res) => {
     const cfg = state.getConfig();
     cfg.servers.push(req.body);
     saveConfig(cfg);
@@ -232,7 +240,7 @@ export function createApiRoutes(state: ApiState) {
   });
 
   // Update a server
-  router.put('/servers/:index', requireAuth, (req, res) => {
+  router.put('/servers/:index', requireAdmin, (req, res) => {
     const cfg = state.getConfig();
     const index = Number(req.params.index);
     if (!cfg.servers[index]) {
@@ -246,7 +254,7 @@ export function createApiRoutes(state: ApiState) {
   });
 
   // Delete a server
-  router.delete('/servers/:index', requireAuth, (req, res) => {
+  router.delete('/servers/:index', requireAdmin, (req, res) => {
     const cfg = state.getConfig();
     const index = Number(req.params.index);
     if (!cfg.servers[index]) {
@@ -260,7 +268,7 @@ export function createApiRoutes(state: ApiState) {
   });
 
   // Validate config without applying
-  router.post('/validate', requireAuth, (req, res) => {
+  router.post('/validate', requireAdmin, (req, res) => {
     try {
       validateConfig(req.body);
       res.json({ valid: true });

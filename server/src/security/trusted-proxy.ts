@@ -125,17 +125,30 @@ export function resolveClientIp(req: IncomingMessage): string {
   const peer = normalizeIp(req.socket.remoteAddress ?? 'unknown');
   if (peer === 'unknown' || !isTrustedPeer(peer)) return peer;
 
+  // A Cloudflare peer always carries the real client in CF-Connecting-IP, which
+  // Cloudflare overwrites. X-Forwarded-For is NOT consulted here: Cloudflare
+  // appends to (not replaces) the client-supplied value, so its first entry is
+  // attacker-controlled and would let a client rotate its apparent IP.
   if (isCloudflareIp(peer)) {
     const cfIp = req.headers['cf-connecting-ip'];
     const value = Array.isArray(cfIp) ? cfIp[0] : cfIp;
     if (value && isIP(normalizeIp(value))) return normalizeIp(value);
+    return peer;
   }
 
+  // Loopback or a configured trusted proxy (nginx, load balancer, ...): walk
+  // X-Forwarded-For from right to left and take the first address that is not
+  // itself a trusted proxy — the entries further left are client-supplied.
   const xff = req.headers['x-forwarded-for'];
   const raw = Array.isArray(xff) ? xff.join(',') : xff;
   if (raw) {
-    const first = raw.split(',')[0]?.trim();
-    if (first && isIP(normalizeIp(first))) return normalizeIp(first);
+    const hops = raw
+      .split(',')
+      .map((part) => normalizeIp(part))
+      .filter((part) => isIP(part));
+    for (let i = hops.length - 1; i >= 0; i--) {
+      if (!isTrustedPeer(hops[i])) return hops[i];
+    }
   }
 
   const realIp = req.headers['x-real-ip'];

@@ -4,12 +4,16 @@
   "description": "Servix core server — reverse proxy, SSL, dashboard",
   "type": "module",
   "main": "dist/index.js",
+  "bin": {
+    "servix": "dist/cli/index.js"
+  },
   "scripts": {
     "dev": "node --watch src/index.ts",
     "build": "tsc",
     "check": "tsc --noEmit",
     "test": "vitest run",
-    "start": "node dist/index.js"
+    "start": "node dist/index.js",
+    "cli": "node dist/cli/index.js"
   },
   "dependencies": {
     "acme-client": "^5.4.0",
@@ -27,6 +31,6 @@
     "@types/jsonwebtoken": "^9.0.6",
     "@types/node": "^22.5.0",
     "typescript": "^5.5.4",
-    "vitest": "^2.1.9"
+    "vitest": "^5.1.2"
   }
 }

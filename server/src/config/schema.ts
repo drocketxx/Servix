@@ -82,7 +82,11 @@ export const applicationSchema = z.object({
   github_account_id: z.string(),
   repo: z.string(),
   branch: z.string(),
-  dockerfile: z.string(),
+  /** Repo-relative Dockerfile path or a `preset:<id>` reference — never an absolute/escaping path. */
+  dockerfile: z.string().refine(
+    (value) => value.startsWith('preset:') || (!/^([a-z]:|[\\/])/i.test(value) && !value.split(/[\\/]/).includes('..')),
+    { message: 'dockerfile must be a path inside the repository or a preset:<id> reference' },
+  ),
   tag_env: z.enum(['prod', 'uat', 'dev']),
   env: z.array(applicationEnvSchema).default([]),
   port: z.number().int().min(1).max(65535),
@@ -125,6 +129,7 @@ export const webhookSchema = z.object({
 export const servixConfigSchema = z.object({
   admin: z.object({ password_hash: z.string().optional() }).optional(),
   cloudflare: z.object({ api_token: z.string().optional() }).optional(),
+  porkbun: z.object({ api_key: z.string().optional(), secret_key: z.string().optional() }).optional(),
   wizard: z.object({ path: z.string().startsWith('/') }),
   dashboard: z.object({
     retention_hours: z.number().int().positive().optional(),

@@ -2,7 +2,8 @@ import { randomBytes, createHmac, timingSafeEqual } from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { getCsrfSecret } from '../security/secrets.ts';
 
-const COOKIE_NAME = 'servix_csrf';
+export const CSRF_COOKIE_NAME = 'servix_csrf';
+const COOKIE_NAME = CSRF_COOKIE_NAME;
 const HEADER_NAME = 'x-csrf-token';
 
 function hmac(value: string): string {
@@ -40,9 +41,15 @@ export function csrfMiddleware(req: Request, res: Response, next: NextFunction):
     res.cookie(COOKIE_NAME, token, { httpOnly: true, sameSite: 'strict' });
   }
 
-  // Skip CSRF for Bearer-token API calls (API-first clients)
+  // Skip CSRF for Bearer-token API calls (API-first clients). The dashboard
+  // session cookie is NOT exempt: it is sent automatically by the browser, so
+  // it must carry the double-submit CSRF token.
   const authHeader = req.headers.authorization ?? '';
-  if (authHeader.toLowerCase().startsWith('bearer ')) {
+  if (authHeader.toLowerCase().startsWith('bearer ') || authHeader.toLowerCase().startsWith('apikey ')) {
+    next();
+    return;
+  }
+  if (req.headers['x-api-key']) {
     next();
     return;
   }

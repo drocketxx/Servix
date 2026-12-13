@@ -17,6 +17,23 @@ const PROXY_TIMEOUT_MS = (() => {
 })();
 
 /**
+ * Maximum request body forwarded upstream (bytes). Prevents a single client
+ * from streaming an unbounded body into a backend. Disable with 0.
+ */
+const MAX_BODY_BYTES = (() => {
+  const value = Number(process.env.SERVIX_MAX_BODY_BYTES);
+  return Number.isFinite(value) && value >= 0 ? value : 100 * 1024 * 1024;
+})();
+
+/** A request that declares a body must use a single, well-formed framing. */
+function hasAmbiguousFraming(req: IncomingMessage): boolean {
+  const te = req.headers['transfer-encoding'];
+  const cl = req.headers['content-length'];
+  // Both framings at once is a request-smuggling vector.
+  return Boolean(te) && Boolean(cl);
+}
+
+/**
  * Proxy an HTTP request to an upstream target.
  */
 export function proxyRequest(
@@ -39,8 +56,25 @@ export function proxyRequest(
       resolve({ status, duration: Date.now() - start });
     };
 
+    if (hasAmbiguousFraming(req)) {
+      res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('Bad Request');
+      finish(400);
+      return;
+    }
+
+    const declared = Number(req.headers['content-length']);
+    if (MAX_BODY_BYTES > 0 && Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+      res.writeHead(413, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('Payload Too Large');
+      finish(413);
+      return;
+    }
+
     const headers = buildForwardHeaders(req, location.proxy_set_header);
-    // Preserve websocket upgrade headers if needed
+    // Preserve websocket upgrade headers only when the location allows it.
+    // A client-supplied upgrade on a plain HTTP location is dropped (the
+    // header is already filtered as hop-by-hop) so it cannot reach the backend.
     if (location.websocket && req.headers.upgrade) {
       headers['connection'] = 'upgrade';
       headers['upgrade'] = req.headers.upgrade;
@@ -87,6 +121,23 @@ export function proxyRequest(
       proxyReq.destroy();
       finish(502);
     });
+
+    // Enforce the body cap for chunked uploads that declare no content-length.
+    if (MAX_BODY_BYTES > 0) {
+      let received = 0;
+      let aborted = false;
+      req.on('data', (chunk: Buffer) => {
+        received += chunk.length;
+        if (aborted || received <= MAX_BODY_BYTES) return;
+        aborted = true;
+        proxyReq.destroy();
+        if (!res.headersSent) {
+          res.writeHead(413, { 'content-type': 'text/plain; charset=utf-8' });
+          res.end('Payload Too Large');
+        }
+        finish(413);
+      });
+    }
 
     req.pipe(proxyReq);
   });

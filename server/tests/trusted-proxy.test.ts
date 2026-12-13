@@ -32,8 +32,21 @@ describe('trusted-proxy', () => {
 
   it('honours X-Forwarded-For from loopback', () => {
     setTrustedProxies([]);
-    const req = fakeReq('127.0.0.1', { 'x-forwarded-for': '1.1.1.1, 10.0.0.1' });
+    const req = fakeReq('127.0.0.1', { 'x-forwarded-for': '1.1.1.1' });
     expect(resolveClientIp(req)).toBe('1.1.1.1');
+  });
+
+  it('ignores a spoofed client entry to the left of the trusted proxy hop', () => {
+    setTrustedProxies([]);
+    // The client sent "9.9.9.9"; nginx appended the real peer (1.1.1.1).
+    const req = fakeReq('127.0.0.1', { 'x-forwarded-for': '9.9.9.9, 1.1.1.1' });
+    expect(resolveClientIp(req)).toBe('1.1.1.1');
+  });
+
+  it('does not trust X-Forwarded-For from a Cloudflare peer without CF-Connecting-IP', () => {
+    setTrustedProxies([]);
+    const req = fakeReq('104.16.0.1', { 'x-forwarded-for': '9.9.9.9' });
+    expect(resolveClientIp(req)).toBe('104.16.0.1');
   });
 
   it('prefers CF-Connecting-IP from a Cloudflare peer', () => {

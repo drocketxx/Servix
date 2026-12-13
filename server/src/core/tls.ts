@@ -30,27 +30,25 @@ export function createTlsServer(context: TlsContext): HttpsServer | Http2SecureS
     }
   };
 
+  /**
+   * Resolve the SecureContext for a hostname.
+   *
+   * An unknown hostname (or a host we hold no certificate for) is rejected
+   * instead of being served another domain's certificate: presenting a
+   * mismatched cert breaks TLS pinning and can leak a domain's identity.
+   */
   const sniCallback = (servername: string, cb: (err: Error | null, ctx?: any) => void) => {
     const domain = String(servername ?? '').trim().toLowerCase();
+    if (!domain) {
+      cb(new Error('TLS handshake without SNI is not supported'));
+      return;
+    }
     const ctx = contextFor(domain);
     if (ctx) {
       cb(null, ctx);
       return;
     }
-
-    // Fall back to any available cert (e.g. the first SSL domain)
-    const config = context.getConfig();
-    for (const server of config.servers ?? []) {
-      if (!server.ssl && server.ssl_mode !== 'letsencrypt') continue;
-      const d = (server.server_name ?? '').replace(/^\*\./, '');
-      const fallback = contextFor(d);
-      if (fallback) {
-        cb(null, fallback);
-        return;
-      }
-    }
-
-    cb(new Error('No certificate available for ' + (domain || 'unknown host')));
+    cb(new Error('No certificate available for ' + domain));
   };
 
   const useHttp2 = process.env.SERVIX_HTTP2 === '1';

@@ -14,6 +14,7 @@
     "check": "npm run check --workspace server && npm run check --workspace ui",
     "test": "npm run test --workspace server",
     "start": "npm run start --workspace server",
+    "cli": "node server/dist/cli/index.js",
     "test:e2e": "node e2e-test.js"
   },
   "license": "MIT"

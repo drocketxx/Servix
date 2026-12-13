@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve, sep } from 'node:path';
 import { buildImage, runDockerStream, runContainer, inspectHostPort, inspectContainerState, removeContainer, restartContainer, dockerAvailable, listServixContainers, listContainersByNamePrefix, inspectCreatedAt, labelContainer, listImages, removeImage, type DockerContainerInfo } from './docker.ts';
 import { cloneUrl } from '../github/client.ts';
 import { broadcast } from '../wizard/events.ts';
@@ -506,7 +506,14 @@ export class DeployManager {
       writeFileSync(path, content, 'utf-8');
       return path;
     }
-    return join(srcDir, app.dockerfile);
+    // The Dockerfile path comes from user config — keep it inside the clone so
+    // a crafted value (e.g. `../../etc/cron.d/x`) cannot reach other files.
+    const dockerfilePath = resolve(srcDir, app.dockerfile);
+    const root = resolve(srcDir);
+    if (dockerfilePath !== root && !dockerfilePath.startsWith(root + sep)) {
+      throw new Error(`Invalid Dockerfile path "${app.dockerfile}" — it must stay inside the repository`);
+    }
+    return dockerfilePath;
   }
 
   /** Test-build an application (clone + docker build) without running it. */

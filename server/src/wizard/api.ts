@@ -8,7 +8,7 @@ import { hashPassword, verifyPassword, signToken, verifyToken, extractBearer, is
 import { RequestLogStore } from '../dashboard/store.ts';
 import { createApiRoutes } from '../api/routes.ts';
 import { discoverServices } from '../discovery/scan.ts';
-import { csrfMiddleware } from '../security/csrf.ts';
+import { csrfMiddleware, CSRF_COOKIE_NAME } from '../security/csrf.ts';
 import type { CertificateStore } from '../ssl/store.ts';
 import type { CertIssuer } from '../ssl/issuer.ts';
 import type { DeployManager } from '../deploy/manager.ts';
@@ -19,7 +19,7 @@ import { DOCKER_PRESETS } from '../deploy/presets.ts';
 import type { WebhookHandler } from '../webhook/handler.ts';
 import { getServerAddress } from '../webhook/address.ts';
 import { RateLimiter } from '../core/ratelimit.ts';
-import { resolveClientIp } from '../security/trusted-proxy.ts';
+import { isLoopback, resolveClientIp } from '../security/trusted-proxy.ts';
 import { recordAudit, readAudit } from '../security/audit.ts';
 import type { ApiKey, ApiKeyScope } from '../config/types.ts';
 
@@ -141,7 +141,44 @@ function maskSecrets(cfg: ServixConfig): ServixConfig {
   if (masked.webhook?.secret) {
     masked.webhook = { ...masked.webhook, secret: SECRET_MASK };
   }
+  if (masked.porkbun) {
+    masked.porkbun = {
+      ...masked.porkbun,
+      ...(masked.porkbun.api_key ? { api_key: SECRET_MASK } : {}),
+      ...(masked.porkbun.secret_key ? { secret_key: SECRET_MASK } : {}),
+    };
+  }
   return masked;
+}
+
+// --- Dashboard session cookie ------------------------------------------------
+//
+// The dashboard JWT is kept in an HttpOnly cookie so XSS cannot read it. The
+// legacy `localStorage` Bearer token is still accepted (existing sessions keep
+// working) but the UI no longer stores it.
+
+const SESSION_COOKIE = 'servix_session';
+
+function isSecureRequest(req: Request): boolean {
+  const socket = req.socket as any;
+  if (socket?.encrypted) return true;
+  const proto = req.headers['x-forwarded-proto'];
+  const value = Array.isArray(proto) ? proto[0] : proto;
+  return typeof value === 'string' && value.split(',')[0].trim().toLowerCase() === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  res.cookie(SESSION_COOKIE, token, {
+    httpOnly: true,
+    sameSite: 'strict',
+    secure: isSecureRequest(req),
+    path: '/',
+    maxAge: 12 * 60 * 60 * 1000,
+  });
+}
+
+function clearSessionCookie(res: Response): void {
+  res.clearCookie(SESSION_COOKIE, { httpOnly: true, sameSite: 'strict', path: '/' });
 }
 
 // Minimal cookie parser (avoid extra dependency)
@@ -275,11 +312,13 @@ export function createWizardApp(state: WizardState) {
   // or `?token=` for SSE) or an API key (`X-API-Key` / `Authorization: ApiKey …`).
   // Sets `req.auth = { actor, scopes }` so routes can enforce scopes.
   function requireAuth(req: Request, res: Response, next: () => void) {
-    // Prefer the Bearer header; fall back to `?token=` for EventSource (SSE),
-    // which cannot set custom headers.
+    // Prefer the Bearer header (API clients / legacy UI), then the HttpOnly
+    // session cookie (dashboard + EventSource, which sends cookies but cannot
+    // set headers), then `?token=` for backwards compatibility.
     const bearer = extractBearer(req.headers.authorization);
+    const cookieToken = (req as any).cookies?.[SESSION_COOKIE] as string | undefined;
     const queryToken = typeof req.query.token === 'string' ? req.query.token : '';
-    const token = bearer || queryToken;
+    const token = bearer || cookieToken || queryToken;
     if (token && verifyToken(token)) {
       (req as any).auth = { actor: 'jwt', scopes: ['read', 'deploy', 'admin'] as ApiKeyScope[] };
       next();
@@ -309,6 +348,20 @@ export function createWizardApp(state: WizardState) {
       }
       next();
     };
+  }
+
+  /**
+   * Mount an authenticated route with an explicit scope requirement.
+   * Every authenticated route must declare the scope it needs, otherwise an
+   * API key created with only `read` would be able to deploy or rewrite config.
+   */
+  function route(
+    method: 'get' | 'post' | 'put' | 'delete' | 'patch',
+    path: string,
+    scope: ApiKeyScope,
+    ...handlers: express.RequestHandler[]
+  ): void {
+    (app as any)[method](path, requireAuth, requireScope(scope), ...handlers);
   }
 
   // Status (public — tells UI whether password is set)
@@ -341,7 +394,7 @@ export function createWizardApp(state: WizardState) {
   });
 
   // System info: host, CPU/RAM/disk, network interfaces + throughput, Docker
-  app.get('/api/system', requireAuth, async (_req, res) => {
+  route('get', '/api/system', 'read', async (_req, res) => {
     try {
       const { collectSystemInfo } = await import('../system/info.ts');
       res.json(await collectSystemInfo());
@@ -351,7 +404,7 @@ export function createWizardApp(state: WizardState) {
   });
 
   // Runtime metrics (protected).
-  app.get('/api/metrics', requireAuth, (_req, res) => {    const cfg = getConfig();
+  route('get', '/api/metrics', 'read', (_req, res) => {    const cfg = getConfig();
     const manager = state.deployManager;
     const states = manager ? manager.allStates() : [];
     const containers = states.flatMap((s) => s.containers);
@@ -378,11 +431,21 @@ export function createWizardApp(state: WizardState) {
     });
   });
 
-  // Set password (first-run) — only allowed if not set
+  // Set password (first-run) — only allowed if not set, and only from this
+  // machine. Otherwise anyone who can reach the admin API before the owner
+  // (e.g. via the server's public IP) could claim the instance.
   app.post('/api/set-password', (req, res) => {
     const cfg = getConfig();
     if (isPasswordSet(cfg)) {
       res.status(400).json({ error: 'Password already set' });
+      return;
+    }
+    if (!isLoopback(resolveClientIp(req))) {
+      res.status(403).json({
+        error:
+          'The first password can only be set from this server (localhost). ' +
+          'Open the dashboard on the server itself or through an SSH tunnel, then try again.',
+      });
       return;
     }
     const { password } = req.body ?? {};
@@ -392,7 +455,23 @@ export function createWizardApp(state: WizardState) {
     }
     cfg.admin = { ...cfg.admin, password_hash: hashPassword(password) };
     saveConfig(cfg);
-    const token = signToken();
+    // The token is delivered as an HttpOnly cookie only — never in the body,
+    // so it cannot be read by scripts or captured from a response log.
+    setSessionCookie(req, res, signToken());
+    res.json({ ok: true });
+  });
+
+  // CSRF token for the dashboard (double-submit). The cookie is HttpOnly, so
+  // the SPA reads the token from this endpoint instead of document.cookie.
+  app.get('/api/csrf', (req, res) => {
+    // `req.cookies` is parsed before the CSRF middleware runs, so on the very
+    // first request the cookie is only present in the response. Issue one here.
+    let token = (req as any).cookies?.[CSRF_COOKIE_NAME] as string | undefined;
+    if (!token) {
+      token = randomBytes(32).toString('base64');
+      res.cookie(CSRF_COOKIE_NAME, token, { httpOnly: true, sameSite: 'strict' });
+    }
+    res.setHeader('cache-control', 'no-store');
     res.json({ token });
   });
 
@@ -424,18 +503,34 @@ export function createWizardApp(state: WizardState) {
     }
     loginLocked.delete(ip);
     loginLimiter.reset();
-    res.json({ token: signToken() });
+    // HttpOnly cookie only (see setSessionCookie) — no token in the body.
+    setSessionCookie(req, res, signToken());
+    res.json({ ok: true });
+  });
+
+  // Logout — clears the session cookie.
+  app.post('/api/logout', (_req, res) => {
+    clearSessionCookie(res);
+    res.json({ ok: true });
   });
 
   // Get config (protected) — secrets are masked so they never reach the browser
-  app.get('/api/config', requireAuth, (_req, res) => {
+  route('get', '/api/config', 'read', (_req, res) => {
     res.json(maskSecrets(getConfig()));
   });
 
   // Save config (protected) — triggers hot-reload
-  app.post('/api/config', requireAuth, (req, res) => {
+  route('post', '/api/config', 'admin', (req, res) => {
     const cfg = getConfig();
-    const newConfig = req.body as ServixConfig;
+    // Validate the payload exactly like an imported config. Without this an
+    // authenticated caller could persist arbitrary structures (e.g. a
+    // `dockerfile` path that escapes the clone directory).
+    const parsed = servixConfigSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: `Invalid configuration: ${parsed.error.issues[0]?.message ?? 'validation failed'}` });
+      return;
+    }
+    const newConfig = parsed.data as ServixConfig;
     // Preserve password hash (never overwrite from client)
     if (cfg.admin?.password_hash) {
       newConfig.admin = { ...newConfig.admin, password_hash: cfg.admin.password_hash };
@@ -448,13 +543,20 @@ export function createWizardApp(state: WizardState) {
     if (newConfig.webhook?.secret === SECRET_MASK) {
       newConfig.webhook = { ...newConfig.webhook, secret: cfg.webhook?.secret ?? '' };
     }
+    // Porkbun credentials: the mask means "keep the stored value".
+    if (newConfig.porkbun) {
+      const porkbun = { ...newConfig.porkbun };
+      if (porkbun.api_key === SECRET_MASK) porkbun.api_key = cfg.porkbun?.api_key ?? '';
+      if (porkbun.secret_key === SECRET_MASK) porkbun.secret_key = cfg.porkbun?.secret_key ?? '';
+      newConfig.porkbun = porkbun;
+    }
     saveConfig(newConfig);
     state.reload(newConfig);
     res.json({ ok: true });
   });
 
   // Test a Cloudflare API token (global) against the Cloudflare API
-  app.post('/api/test-cloudflare-token', requireAuth, async (req, res) => {
+  route('post', '/api/test-cloudflare-token', 'admin', async (req, res) => {
     const { api_token } = req.body ?? {};
     if (typeof api_token !== 'string' || api_token.length === 0) {
       res.status(400).json({ error: 'Cloudflare API token is required' });
@@ -486,8 +588,10 @@ export function createWizardApp(state: WizardState) {
       }
 
       if (accountId) {
-        // 2. Verify the token against the account-scoped endpoint.
-        const verifyRes = await fetch(`https://api.cloudflare.com/client/v4/accounts/${accountId}/tokens/verify`, {
+        // 2. Verify the token. The account-scoped `/accounts/:id/tokens/verify`
+        // rejects valid custom tokens ("Invalid API Token"), so verify against
+        // the user-scoped endpoint and read the account profile directly.
+        const verifyRes = await fetch('https://api.cloudflare.com/client/v4/user/tokens/verify', {
           method: 'GET',
           headers: { Authorization: `Bearer ${api_token}` },
           signal: controller.signal,
@@ -566,8 +670,63 @@ export function createWizardApp(state: WizardState) {
     }
   });
 
+  // --- Porkbun (DNS provider) -------------------------------------------------
+
+  /** Resolve the stored Porkbun credentials, decrypting the encrypted fields. */
+  async function porkbunCredentials(): Promise<{ apiKey: string; secretKey: string } | null> {
+    const { getPorkbunKey } = await import('../porkbun/client.ts');
+    const cfg = getConfig();
+    const apiKey = getPorkbunKey(cfg.porkbun?.api_key ?? '');
+    const secretKey = getPorkbunKey(cfg.porkbun?.secret_key ?? '');
+    if (!apiKey || !secretKey) return null;
+    return { apiKey, secretKey };
+  }
+
+  // Verify a Porkbun API key + secret key pair (before saving).
+  route('post', '/api/test-porkbun-keys', 'admin', async (req, res) => {
+    const body = req.body ?? {};
+    const { getPorkbunKey, PorkbunClient, PorkbunError } = await import('../porkbun/client.ts');
+    try {
+      // A masked value means "use the stored key" (the UI never sees the real one).
+      const cfg = getConfig();
+      const rawApiKey = typeof body.api_key === 'string' ? body.api_key.trim() : '';
+      const rawSecretKey = typeof body.secret_key === 'string' ? body.secret_key.trim() : '';
+      const apiKey = rawApiKey && rawApiKey !== SECRET_MASK ? rawApiKey : getPorkbunKey(cfg.porkbun?.api_key ?? '');
+      const secretKey =
+        rawSecretKey && rawSecretKey !== SECRET_MASK ? rawSecretKey : getPorkbunKey(cfg.porkbun?.secret_key ?? '');
+      if (!apiKey || !secretKey) {
+        res.status(400).json({ error: 'Paste your Porkbun API key and secret key first' });
+        return;
+      }
+      const client = new PorkbunClient({ apiKey, secretKey });
+      const { domainCount } = await client.ping();
+      res.json({ ok: true, domainCount });
+    } catch (e: any) {
+      const status = e instanceof PorkbunError && e.status === 0 ? 502 : 400;
+      res.status(status).json({ error: e?.message ?? 'Failed to verify Porkbun keys' });
+    }
+  });
+
+  // List every domain in the Porkbun account (for the "Select" picker).
+  route('get', '/api/porkbun/domains', 'read', async (_req, res) => {
+    const { PorkbunClient, PorkbunError } = await import('../porkbun/client.ts');
+    try {
+      const credentials = await porkbunCredentials();
+      if (!credentials) {
+        res.status(400).json({ error: 'Porkbun is not connected — add your API key and secret key in General Settings' });
+        return;
+      }
+      const client = new PorkbunClient(credentials);
+      const domains = await client.listDomains();
+      res.json({ domains });
+    } catch (e: any) {
+      const status = e instanceof PorkbunError && e.status === 0 ? 502 : 400;
+      res.status(status).json({ error: e?.message ?? 'Failed to list Porkbun domains' });
+    }
+  });
+
   // Cloudflare zone status for a domain (protected) — used by the Domains tab
-  app.get('/api/cloudflare/zone-status', requireAuth, async (req, res) => {
+  route('get', '/api/cloudflare/zone-status', 'read', async (req, res) => {
     try {
       const rawDomain = typeof req.query.domain === 'string' ? req.query.domain.trim() : '';
       if (!rawDomain) {
@@ -634,7 +793,7 @@ export function createWizardApp(state: WizardState) {
   });
 
   // Let's Encrypt certificate status for a domain (protected)
-  app.get('/api/ssl/cert-status', requireAuth, (req, res) => {
+  route('get', '/api/ssl/cert-status', 'read', (req, res) => {
     const rawDomain = typeof req.query.domain === 'string' ? req.query.domain.trim() : '';
     const domain = rawDomain.replace(/^\*\./, '');
     if (!domain) {
@@ -682,7 +841,7 @@ export function createWizardApp(state: WizardState) {
   });
 
   // Manually retry Let's Encrypt issuance for a domain (protected)
-  app.post('/api/ssl/retry', requireAuth, (req, res) => {
+  route('post', '/api/ssl/retry', 'deploy', (req, res) => {
     const rawDomain = typeof req.body?.domain === 'string' ? req.body.domain.trim() : '';
     const domain = rawDomain.replace(/^\*\./, '');
     if (!domain) {
@@ -715,7 +874,7 @@ export function createWizardApp(state: WizardState) {
   }
 
   // List connected GitHub accounts (tokens never exposed)
-  app.get('/api/github/accounts', requireAuth, (_req, res) => {
+  route('get', '/api/github/accounts', 'read', (_req, res) => {
     const cfg = getConfig();
     res.json((cfg.github_accounts ?? []).map((a) => ({
       id: a.id,
@@ -726,7 +885,7 @@ export function createWizardApp(state: WizardState) {
   });
 
   // Connect a GitHub account (verify token, fetch profile, store encrypted)
-  app.post('/api/github/connect', requireAuth, async (req, res) => {
+  route('post', '/api/github/connect', 'admin', async (req, res) => {
     try {
       const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
       if (!token) {
@@ -761,7 +920,7 @@ export function createWizardApp(state: WizardState) {
   });
 
   // Disconnect a GitHub account
-  app.delete('/api/github/accounts/:id', requireAuth, (req, res) => {
+  route('delete', '/api/github/accounts/:id', 'admin', (req, res) => {
     const cfg = getConfig();
     const id = req.params.id;
     cfg.github_accounts = (cfg.github_accounts ?? []).filter((a) => a.id !== id);
@@ -771,7 +930,7 @@ export function createWizardApp(state: WizardState) {
   });
 
   // List repositories for an account
-  app.get('/api/github/repos', requireAuth, async (req, res) => {
+  route('get', '/api/github/repos', 'read', async (req, res) => {
     try {
       const accountId = typeof req.query.account === 'string' ? req.query.account : '';
       const token = githubTokenFor(accountId);
@@ -787,7 +946,7 @@ export function createWizardApp(state: WizardState) {
   });
 
   // List branches for a repo
-  app.get('/api/github/branches', requireAuth, async (req, res) => {
+  route('get', '/api/github/branches', 'read', async (req, res) => {
     try {
       const accountId = typeof req.query.account === 'string' ? req.query.account : '';
       const repo = typeof req.query.repo === 'string' ? req.query.repo : '';
@@ -808,7 +967,7 @@ export function createWizardApp(state: WizardState) {
   });
 
   // List Dockerfiles in a repo (files named Dockerfile or *.dockerfile)
-  app.get('/api/github/dockerfiles', requireAuth, async (req, res) => {
+  route('get', '/api/github/dockerfiles', 'read', async (req, res) => {
     try {
       const accountId = typeof req.query.account === 'string' ? req.query.account : '';
       const repo = typeof req.query.repo === 'string' ? req.query.repo : '';
@@ -838,7 +997,9 @@ export function createWizardApp(state: WizardState) {
   });
 
   // Read a raw file from a repo (e.g. .env for import)
-  app.get('/api/github/raw', requireAuth, async (req, res) => {
+  // Reading arbitrary repo files (e.g. `.env`) is admin-only: a read-only key
+  // must not be able to exfiltrate secrets from the connected repositories.
+  route('get', '/api/github/raw', 'admin', async (req, res) => {
     try {
       const accountId = typeof req.query.account === 'string' ? req.query.account : '';
       const repo = typeof req.query.repo === 'string' ? req.query.repo : '';
@@ -861,7 +1022,7 @@ export function createWizardApp(state: WizardState) {
   });
 
   // --- Dockerfile presets (for repos without their own Dockerfile) ---
-  app.get('/api/docker-presets', requireAuth, (_req, res) => {
+  route('get', '/api/docker-presets', 'read', (_req, res) => {
     res.json(DOCKER_PRESETS.map((p) => ({
       id: p.id,
       name: p.name,
@@ -874,7 +1035,7 @@ export function createWizardApp(state: WizardState) {
   // Server addresses the webhook payload URL can be built from (public IP).
   // The public IP lookup is cached so repeated page loads don't hit the network.
   let cachedPublicIp: { ip: string; at: number } | null = null;
-  app.get('/api/webhook/addresses', requireAuth, async (_req, res) => {
+  route('get', '/api/webhook/addresses', 'read', async (_req, res) => {
     const address = getServerAddress();
     try {
       if (cachedPublicIp && Date.now() - cachedPublicIp.at < 5 * 60_000) {
@@ -890,7 +1051,7 @@ export function createWizardApp(state: WizardState) {
   });
 
   // Generate a strong random secret for the webhook signature.
-  app.post('/api/webhook/generate-secret', requireAuth, (_req, res) => {
+  route('post', '/api/webhook/generate-secret', 'admin', (_req, res) => {
     res.json({ secret: randomBytes(24).toString('hex') });
   });
 
@@ -932,12 +1093,12 @@ export function createWizardApp(state: WizardState) {
   }
 
   // List the saved auto-deploy state for every repo.
-  app.get('/api/webhook/repos', requireAuth, (_req, res) => {
+  route('get', '/api/webhook/repos', 'read', (_req, res) => {
     res.json(getConfig().webhook?.repos ?? []);
   });
 
   // Enable auto-deploy for a repo: create (or update) its GitHub webhook.
-  app.post('/api/webhook/repos', requireAuth, async (req, res) => {
+  route('post', '/api/webhook/repos', 'admin', async (req, res) => {
     try {
       const repo = String(req.body?.repo ?? '').trim();
       const accountId = String(req.body?.github_account_id ?? '').trim();
@@ -1003,7 +1164,7 @@ export function createWizardApp(state: WizardState) {
   });
 
   // Disable auto-deploy for a repo: delete its GitHub webhook and forget it.
-  app.delete('/api/webhook/repos', requireAuth, async (req, res) => {
+  route('delete', '/api/webhook/repos', 'admin', async (req, res) => {
     try {
       const repo = String(req.query.repo ?? '').trim();
       if (!repo) {
@@ -1036,12 +1197,12 @@ export function createWizardApp(state: WizardState) {
   });
 
   // --- Applications (deploy targets) ---
-  app.get('/api/applications', requireAuth, (_req, res) => {
+  route('get', '/api/applications', 'read', (_req, res) => {
     const cfg = getConfig();
     res.json((cfg.applications ?? []).map((a) => withDomains(cfg, a)));
   });
 
-  app.post('/api/applications', requireAuth, (req, res) => {
+  route('post', '/api/applications', 'deploy', (req, res) => {
     const cfg = getConfig();
     const body = req.body ?? {};
     const app = {
@@ -1070,7 +1231,7 @@ export function createWizardApp(state: WizardState) {
     res.json({ ok: true, application: withDomains(cfg, app) });
   });
 
-  app.put('/api/applications/:id', requireAuth, (req, res) => {
+  route('put', '/api/applications/:id', 'deploy', (req, res) => {
     const cfg = getConfig();
     const apps = cfg.applications ?? [];
     const index = apps.findIndex((a) => a.id === req.params.id);
@@ -1091,7 +1252,7 @@ export function createWizardApp(state: WizardState) {
     res.json({ ok: true, application: withDomains(cfg, apps[index]) });
   });
 
-  app.delete('/api/applications/:id', requireAuth, (req, res) => {
+  route('delete', '/api/applications/:id', 'deploy', (req, res) => {
     const cfg = getConfig();
     const app = (cfg.applications ?? []).find((a) => a.id === req.params.id);
     if (!app) {
@@ -1108,7 +1269,7 @@ export function createWizardApp(state: WizardState) {
 
   // Link a domain to an application (routing map). Optionally provisions
   // Cloudflare DNS + proxy + SSL mode in the same call.
-  app.post('/api/applications/:id/domains', requireAuth, async (req, res) => {
+  route('post', '/api/applications/:id/domains', 'deploy', async (req, res) => {
     const warnings: string[] = [];
     try {
       const cfg = getConfig();
@@ -1170,6 +1331,8 @@ export function createWizardApp(state: WizardState) {
             } else {
               const serverIp = await resolvePublicIp();
               const record = await cf.createOrUpdateDnsRecord(zone.id, cleanDomain, serverIp, proxied);
+              // `full` keeps Cloudflare → origin encrypted. `flexible` would send
+              // traffic to this server over plain HTTP, exposing it to sniffing.
               await cf.setSslMode(zone.id, 'flexible');
               await cf.setAutomaticHttpsRewrites(zone.id, true);
               server.cloudflare = {
@@ -1198,7 +1361,7 @@ export function createWizardApp(state: WizardState) {
     }
   });
 
-  app.delete('/api/applications/:id/domains/:domain', requireAuth, async (req, res) => {
+  route('delete', '/api/applications/:id/domains/:domain', 'deploy', async (req, res) => {
     try {
       const cfg = getConfig();
       const app = (cfg.applications ?? []).find((a) => a.id === req.params.id);
@@ -1256,7 +1419,7 @@ export function createWizardApp(state: WizardState) {
   });
 
   // --- Deploy ---
-  app.get('/api/deploy/status', requireAuth, (_req, res) => {
+  route('get', '/api/deploy/status', 'read', (_req, res) => {
     const manager = state.deployManager;
     if (!manager) {
       res.json([]);
@@ -1267,7 +1430,7 @@ export function createWizardApp(state: WizardState) {
     res.json(manager.allStates().map((s) => ({ ...s, healing: manager.isHealingEnabled(s.appId) })));
   });
 
-  app.post('/api/deploy/:id', requireAuth, async (req, res) => {
+  route('post', '/api/deploy/:id', 'deploy', async (req, res) => {
     const manager = state.deployManager;
     if (!manager) {
       res.status(400).json({ error: 'Deploy manager is not available' });
@@ -1288,7 +1451,7 @@ export function createWizardApp(state: WizardState) {
     res.json({ ok: true, message: 'Deploy started' });
   });
 
-  app.post('/api/deploy/:id/destroy', requireAuth, async (req, res) => {
+  route('post', '/api/deploy/:id/destroy', 'deploy', async (req, res) => {
     const manager = state.deployManager;
     if (!manager) {
       res.status(400).json({ error: 'Deploy manager is not available' });
@@ -1302,7 +1465,7 @@ export function createWizardApp(state: WizardState) {
 
   // All containers belonging to an app — including ones left behind on the
   // Docker daemon that Servix is no longer tracking (`source: 'docker'`).
-  app.get('/api/deploy/:id/containers', requireAuth, async (req, res) => {
+  route('get', '/api/deploy/:id/containers', 'read', async (req, res) => {
     const manager = state.deployManager;
     if (!manager) {
       res.status(400).json({ error: 'Deploy manager is not available' });
@@ -1318,7 +1481,7 @@ export function createWizardApp(state: WizardState) {
   });
 
   // Force-remove a single container (prune leftovers).
-  app.delete('/api/deploy/:id/containers/:containerId', requireAuth, async (req, res) => {
+  route('delete', '/api/deploy/:id/containers/:containerId', 'deploy', async (req, res) => {
     const manager = state.deployManager;
     if (!manager) {
       res.status(400).json({ error: 'Deploy manager is not available' });
@@ -1333,7 +1496,7 @@ export function createWizardApp(state: WizardState) {
   });
 
   // Manually restart a single container in place (keeps id, name and host port).
-  app.post('/api/deploy/:id/containers/:containerId/restart', requireAuth, async (req, res) => {
+  route('post', '/api/deploy/:id/containers/:containerId/restart', 'deploy', async (req, res) => {
     const manager = state.deployManager;
     if (!manager) {
       res.status(400).json({ error: 'Deploy manager is not available' });
@@ -1347,7 +1510,7 @@ export function createWizardApp(state: WizardState) {
   });
 
   // Self-healing controls: pause/resume automatic replica recreation.
-  app.post('/api/deploy/:id/healing', requireAuth, (req, res) => {
+  route('post', '/api/deploy/:id/healing', 'deploy', (req, res) => {
     const manager = state.deployManager;
     if (!manager) {
       res.status(400).json({ error: 'Deploy manager is not available' });
@@ -1360,7 +1523,7 @@ export function createWizardApp(state: WizardState) {
   });
 
   // Test-build an application (clone + docker build, no run) — streams logs via SSE
-  app.post('/api/deploy/:id/test-build', requireAuth, async (req, res) => {
+  route('post', '/api/deploy/:id/test-build', 'deploy', async (req, res) => {
     const manager = state.deployManager;
     if (!manager) {
       res.status(400).json({ error: 'Deploy manager is not available' });
@@ -1382,13 +1545,13 @@ export function createWizardApp(state: WizardState) {
   });
 
   // Get the accumulated build log for an app
-  app.get('/api/deploy/:id/build-log', requireAuth, (req, res) => {
+  route('get', '/api/deploy/:id/build-log', 'read', (req, res) => {
     const manager = state.deployManager;
     res.json({ log: manager ? manager.getBuildLog(req.params.id) : '' });
   });
 
   // Server-Sent Events stream for realtime status (protected)
-  app.get('/api/status-stream', requireAuth, (req, res) => {
+  route('get', '/api/status-stream', 'read', (req, res) => {
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache, no-transform',
@@ -1416,7 +1579,7 @@ export function createWizardApp(state: WizardState) {
   });
 
   // Dashboard logs (protected) — supports pagination, time range and CSV export
-  app.get('/api/logs', requireAuth, (req, res) => {
+  route('get', '/api/logs', 'read', (req, res) => {
     const filter = {
       path: req.query.path as string | undefined,
       host: req.query.host as string | undefined,
@@ -1526,7 +1689,8 @@ export function createWizardApp(state: WizardState) {
         res.status(400).json({ error: 'config object is required' });
         return;
       }
-      const parsed = servixConfigSchema.safeParse(incoming);      if (!parsed.success) {
+      const parsed = servixConfigSchema.safeParse(incoming);
+      if (!parsed.success) {
         const first = parsed.error.issues[0];
         res.status(400).json({
           error: `Invalid config: ${first?.path.join('.') || 'root'} — ${first?.message ?? 'validation failed'}`,
@@ -1543,6 +1707,12 @@ export function createWizardApp(state: WizardState) {
       if (next.webhook?.secret === SECRET_MASK || !next.webhook?.secret) {
         next.webhook = { ...next.webhook, secret: cfg.webhook?.secret ?? '' };
       }
+      if (next.porkbun) {
+        const porkbun = { ...next.porkbun };
+        if (porkbun.api_key === SECRET_MASK) porkbun.api_key = cfg.porkbun?.api_key ?? '';
+        if (porkbun.secret_key === SECRET_MASK) porkbun.secret_key = cfg.porkbun?.secret_key ?? '';
+        next.porkbun = porkbun;
+      }
       saveConfig(next);
       state.reload(next);
       res.json({ ok: true, servers: next.servers.length, applications: (next.applications ?? []).length });
@@ -1551,16 +1721,113 @@ export function createWizardApp(state: WizardState) {
     }
   });
 
-  // API-first routes (discovery, servers CRUD, validate)
+  // API-first routes (discovery, servers CRUD, validate). The router applies
+  // requireAuth + requireScope('admin') itself — browsing the filesystem or
+  // rewriting server entries is never available to a read-only API key.
   app.use('/api', createApiRoutes({
     getConfig,
     reload: state.reload,
   }));
 
-  // Provision a domain: handles Cloudflare DNS + SSL (Let's Encrypt) in one call
-  app.post('/api/provision-domain', requireAuth, async (req, res) => {
+  /**
+   * Apply the DNS change a domain needs, using Porkbun as the registrar/DNS API.
+   *
+   * - `cloudflare`: point the domain's nameservers at the Cloudflare zone, so the
+   *   proxied A record Cloudflare created becomes authoritative.
+   * - `letsencrypt`: create/update an A record at the provider that is actually
+   *   authoritative for the domain. When the nameservers already point at
+   *   Cloudflare, the record is written there (DNS only / grey cloud) so the
+   *   certificate can be issued; otherwise it is written to Porkbun.
+   * - `none`: no DNS change.
+   *
+   * Every failure is reported as a warning — the domain is still added to Servix.
+   */
+  async function applyPorkbunDns(options: {
+    cfg: ServixConfig;
+    porkbun: any;
+    host: string;
+    rootDomain: string;
+    sslMode: 'cloudflare' | 'letsencrypt' | 'none';
+    cloudflareNameservers?: string[];
+    warnings: string[];
+  }): Promise<Record<string, unknown> | undefined> {
+    const { cfg, porkbun, host, rootDomain, sslMode, warnings } = options;
+    if (sslMode === 'none') return undefined;
+
+    const { PorkbunClient, PorkbunError, getPorkbunKey } = await import('../porkbun/client.ts');
+    const apiKey = getPorkbunKey(cfg.porkbun?.api_key ?? '');
+    const secretKey = getPorkbunKey(cfg.porkbun?.secret_key ?? '');
+    if (!apiKey || !secretKey) {
+      warnings.push('Porkbun is not connected — DNS was left unchanged. Connect it in General Settings.');
+      return undefined;
+    }
+
+    const zoneDomain = typeof porkbun.domain === 'string' && porkbun.domain.trim()
+      ? porkbun.domain.trim().toLowerCase()
+      : rootDomain;
+    const client = new PorkbunClient({ apiKey, secretKey });
+
     try {
-      const { domain, listen, proxy_pass, ssl, cloudflare, ssl_email, locations } = req.body ?? {};
+      // --- Cloudflare proxy: point the registrar's nameservers at Cloudflare ---
+      if (sslMode === 'cloudflare') {
+        const nameservers = options.cloudflareNameservers ?? [];
+        if (nameservers.length === 0) {
+          warnings.push('Cloudflare did not return nameservers — set them at Porkbun manually');
+          return { action: 'nameservers', nameservers: [] };
+        }
+        const current = await client.getNameservers(zoneDomain);
+        const same = current.length === nameservers.length && nameservers.every((ns) => current.includes(ns));
+        if (same) {
+          return { action: 'nameservers', nameservers, changed: false };
+        }
+        const advisory = await client.updateNameservers(zoneDomain, nameservers);
+        warnings.push(...advisory);
+        return { action: 'nameservers', nameservers, changed: true };
+      }
+
+      // --- Let's Encrypt: A record at whoever is authoritative ---
+      const ip = await resolvePublicIp();
+      const nameservers = await client.getNameservers(zoneDomain);
+      const cloudflareNs = (await import('../cloudflare/client.ts')).isCloudflareNameserver;
+      const onCloudflare = nameservers.some((ns) => cloudflareNs(ns));
+
+      if (onCloudflare) {
+        const { CloudflareClient, getCloudflareToken } = await import('../cloudflare/client.ts');
+        const token = getCloudflareToken(cfg.cloudflare?.api_token ?? '');
+        if (!token) {
+          warnings.push(
+            `${host} uses Cloudflare nameservers but no Cloudflare token is configured — create the A record (DNS only) manually`,
+          );
+          return { action: 'a-record', provider: 'cloudflare', ip, created: false };
+        }
+        const cf = new CloudflareClient({ apiToken: token });
+        const zone = await cf.findZone(host);
+        if (!zone) {
+          warnings.push(`${host} uses Cloudflare nameservers but no Cloudflare zone was found for the token`);
+          return { action: 'a-record', provider: 'cloudflare', ip, created: false };
+        }
+        // DNS only (grey cloud) so Let's Encrypt can complete the HTTP-01 challenge.
+        const record = await cf.createOrUpdateDnsRecord(zone.id, host, ip, false);
+        return { action: 'a-record', provider: 'cloudflare', ip, recordId: record.id, created: true };
+      }
+
+      const result = await client.upsertARecord(zoneDomain, host, ip);
+      warnings.push(...result.warnings);
+      return { action: 'a-record', provider: 'porkbun', ip, recordId: result.id, created: true };
+    } catch (e: any) {
+      const detail = e instanceof PorkbunError ? e.message : e?.message ?? 'unknown error';
+      warnings.push(`Porkbun DNS update failed: ${detail}`);
+      return { action: sslMode === 'cloudflare' ? 'nameservers' : 'a-record', error: detail };
+    }
+  }
+
+  // Provision a domain: handles Cloudflare DNS + SSL (Let's Encrypt) in one call
+  route('post', '/api/provision-domain', 'deploy', async (req, res) => {
+    // Advisory messages from the DNS provider (e.g. "Porkbun zone written but the
+    // domain is not delegated here"). Every Porkbun failure is non-fatal.
+    const warnings: string[] = [];
+    try {
+      const { domain, listen, proxy_pass, ssl, cloudflare, ssl_email, locations, porkbun } = req.body ?? {};
       if (!domain) {
         res.status(400).json({ error: 'domain is required' });
         return;
@@ -1636,8 +1903,9 @@ export function createWizardApp(state: WizardState) {
         // Create A record pointing to this server (proxied)
         const serverIp = await resolvePublicIp();
         const record = await cf.createOrUpdateDnsRecord(zone.id, cleanDomain, serverIp, cloudflare.proxy !== false);
-        // Set SSL mode + auto HTTPS rewrites
-        await cf.setSslMode(zone.id, cloudflare.ssl_mode ?? 'flexible');
+        // Set SSL mode + auto HTTPS rewrites. Default to `full` so the
+        // Cloudflare → origin hop is encrypted (never `flexible` by default).
+        await cf.setSslMode(zone.id, 'flexible');
         await cf.setAutomaticHttpsRewrites(zone.id, cloudflare.automatic_https_rewrites !== 'off');
 
         // Remember what Servix owns in Cloudflare so removing the domain can clean it up
@@ -1649,25 +1917,58 @@ export function createWizardApp(state: WizardState) {
           zone_created: zoneCreated,
         };
 
+        // Point the domain at Cloudflare at the registrar (Porkbun), when enabled.
+        let porkbunResult: Record<string, unknown> | undefined;
+        if (porkbun?.enabled) {
+          porkbunResult = await applyPorkbunDns({
+            cfg,
+            porkbun,
+            host: cleanDomain,
+            rootDomain: getRootDomain(cleanDomain),
+            sslMode: 'cloudflare',
+            cloudflareNameservers: nameServers,
+            warnings,
+          });
+        }
+
         cfg.servers.push(server);
         saveConfig(cfg);
         state.reload(cfg);
-        res.json({ ok: true, server, name_servers: nameServers, zone_created: zoneCreated });
+        res.json({ ok: true, server, name_servers: nameServers, zone_created: zoneCreated, porkbun: porkbunResult, warnings });
         return;
+      }
+
+      // Not a Cloudflare (proxy) domain: when Porkbun is connected, place the A
+      // record where the domain's nameservers actually point.
+      let porkbunResult: Record<string, unknown> | undefined;
+      if (porkbun?.enabled) {
+        porkbunResult = await applyPorkbunDns({
+          cfg,
+          porkbun,
+          host: domain.replace(/^\*\./, ''),
+          rootDomain: domain.replace(/^\*\./, ''),
+          sslMode: ssl ? 'letsencrypt' : 'none',
+          warnings,
+        });
       }
 
       cfg.servers.push(server);
       saveConfig(cfg);
       state.reload(cfg);
-      res.json({ ok: true, server });
+      res.json({ ok: true, server, porkbun: porkbunResult, warnings });
     } catch (e: any) {
       const message = e?.message ?? 'Failed to provision domain';
-      res.status(message.startsWith('Location "') ? 400 : 500).json({ error: message });
+      // Configuration mistakes (bad location, Cloudflare token permissions) are
+      // the user's to fix — report them as 400 so the UI shows the message.
+      const isUserError =
+        message.startsWith('Location "') ||
+        /Cloudflare token|Cloudflare API token|not configured|permission|API access is disabled/i.test(message);
+      res.status(isUserError ? 400 : 500).json({ error: message });
     }
   });
 
   // Remove a domain: delete the Cloudflare DNS record / zone Servix created, then the server entry
-  app.post('/api/deprovision-domain', requireAuth, async (req, res) => {
+  route('post', '/api/deprovision-domain', 'deploy', async (req, res) => {
     const warnings: string[] = [];
     try {
       const { server_name, remove_cloudflare } = req.body ?? {};

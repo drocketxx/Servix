@@ -16,6 +16,12 @@ export interface CloudflareGlobalConfig {
   api_token?: string;
 }
 
+/** Porkbun API credentials (both encrypted at rest). */
+export interface PorkbunConfig {
+  api_key?: string;
+  secret_key?: string;
+}
+
 export interface ProxySetHeader {
   [key: string]: string;
 }
@@ -78,6 +84,8 @@ export interface ServerConfig {
 export interface ServixConfig {
   admin?: AdminConfig;
   cloudflare?: CloudflareGlobalConfig;
+  /** Porkbun API credentials — used to list domains and write DNS/nameservers */
+  porkbun?: PorkbunConfig;
   wizard: WizardConfig;
   dashboard?: DashboardConfig;
   /** Proxy ranges whose X-Forwarded-For / CF-Connecting-IP headers are trusted */

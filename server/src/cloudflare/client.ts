@@ -60,8 +60,14 @@ export class CloudflareClient {
   }
 
   async getAccounts(): Promise<{ id: string; name?: string }[]> {
-    const data = await this.request<{ result: { id: string; name?: string }[] }>(`/accounts`);
-    return data.result;
+    try {
+      const data = await this.request<{ result?: { id: string; name?: string }[] }>(`/accounts`);
+      return Array.isArray(data.result) ? data.result : [];
+    } catch {
+      // Tokens without "Account: Read" get a 403 here — callers fall back to
+      // /memberships (see getTokenAccountId) instead of failing outright.
+      return [];
+    }
   }
 
   async getZone(domain: string): Promise<CloudflareZone | null> {
@@ -86,11 +92,53 @@ export class CloudflareClient {
   }
 
   async createZone(domain: string): Promise<CloudflareZone> {
-    const accounts = await this.getAccounts();
-    if (!accounts.length) {
-      throw new Error('No Cloudflare account found for this API token');
+    const accountId = await this.resolveAccountId();
+    if (!accountId) {
+      throw new Error(
+        'Cloudflare account could not be determined for this token. ' +
+          'Make sure the token has Zone → Zone → Edit and Account → Account Settings → Read.',
+      );
     }
-    const accountId = accounts[0].id;
+    return this.createZoneInAccount(domain, accountId);
+  }
+
+  /**
+   * Find the account to create zones in. Tries, in order:
+   *  1. `GET /accounts` (needs "Account: Read")
+   *  2. `GET /memberships` (returns the accounts the token can act on)
+   *  3. the account of a zone the token can already see (most tokens have
+   *     Zone:Read, so this works even without any account-level permission)
+   */
+  private async resolveAccountId(): Promise<string | null> {
+    const accounts = await this.getAccounts();
+    if (accounts.length > 0) return accounts[0].id;
+
+    try {
+      const data = await this.request<{
+        success?: boolean;
+        result?: { account?: { id?: string; name?: string } }[];
+      }>(`/memberships`);
+      const first = Array.isArray(data?.result) ? data.result[0] : null;
+      if (typeof first?.account?.id === 'string') return first.account.id;
+    } catch {
+      /* fall through to the zone lookup */
+    }
+
+    try {
+      const data = await this.request<{
+        success?: boolean;
+        result?: { account?: { id?: string } }[];
+      }>(`/zones?per_page=1`);
+      const first = Array.isArray(data?.result) ? data.result[0] : null;
+      if (typeof first?.account?.id === 'string') return first.account.id;
+    } catch {
+      /* no account could be resolved */
+    }
+
+    return null;
+  }
+
+  private async createZoneInAccount(domain: string, accountId: string): Promise<CloudflareZone> {
     const data = await this.request<{
       success: boolean;
       result: CloudflareZone;
@@ -304,6 +352,11 @@ export function getCloudflareToken(encryptedOrPlain: string): string {
     return decryptSecret(encryptedOrPlain);
   }
   return encryptedOrPlain;
+}
+
+/** Whether a nameserver hostname belongs to Cloudflare (e.g. `x.ns.cloudflare.com`). */
+export function isCloudflareNameserver(nameserver: string): boolean {
+  return /(^|\.)ns\.cloudflare\.com$/i.test(String(nameserver ?? '').trim().replace(/\.+$/, ''));
 }
 
 /** Normalize a hostname: trim, lowercase, strip wildcard and trailing dot. */
