@@ -581,19 +581,23 @@ async function cmdUpdate(args: string[]): Promise<void> {
         return;
       }
       // npm ships as runtime/bin/npm (tarball) or runtime/npm (copied layout).
-      // Both are shell scripts that start with `#!/usr/bin/env node`, so run
-      // them with the bundled Node and put its directory on PATH.
+      // Both are shell scripts starting with `#!/usr/bin/env node`, so run the
+      // real npm-cli.js with the bundled Node.
       const npmCandidates = [
         join(INSTALL_ROOT, 'runtime', 'bin', 'npm'),
         join(INSTALL_ROOT, 'runtime', 'npm'),
       ];
       const bundledNpm = npmCandidates.find((p) => existsSync(p));
-      const nodeDir = join(INSTALL_ROOT, 'runtime', 'bin');
-      const env = { ...process.env };
+      const nodeBin =
+        [join(INSTALL_ROOT, 'runtime', 'bin', 'node'), join(INSTALL_ROOT, 'runtime', 'node')].find((p) =>
+          existsSync(p),
+        ) ?? process.execPath;
+      const env = { ...process.env, PATH: `${dirname(nodeBin)}:${process.env.PATH ?? ''}` };
       if (bundledNpm) {
-        const nodeBin = [join(nodeDir, 'node'), join(INSTALL_ROOT, 'runtime', 'node')].find((p) => existsSync(p)) ?? process.execPath;
-        env.PATH = `${dirname(nodeBin)}:${env.PATH ?? ''}`;
-        execFileSync(nodeBin, [bundledNpm, ...args], { cwd: INSTALL_ROOT, stdio: 'inherit', env });
+        // Resolve the symlink (runtime/npm -> ../lib/node_modules/npm/bin/npm-cli.js).
+        const npmCli = join(INSTALL_ROOT, 'runtime', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
+        const entry = existsSync(npmCli) ? npmCli : bundledNpm;
+        execFileSync(nodeBin, [entry, ...args], { cwd: INSTALL_ROOT, stdio: 'inherit', env });
         return;
       }
       execFileSync('npm', args, { cwd: INSTALL_ROOT, stdio: 'inherit', env });
