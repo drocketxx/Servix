@@ -203,22 +203,27 @@ function cmdStop(): void {
  * Stop every Servix instance for this install: the tracked PID, and (on Linux)
  * a systemd unit. Used by `update` so the new build always runs.
  */
-async function stopEverything(): Promise<void> {
+/**
+ * Stop every Servix instance for this install: the systemd unit (when present)
+ * and the tracked PID. Used by `update` so the new build always runs.
+ */
+async function stopEverything(): Promise<'systemd' | 'cli'> {
+  if (process.platform === 'linux' && process.getuid?.() === 0) {
+    const { execFileSync } = await import('node:child_process');
+    try {
+      execFileSync('systemctl', ['stop', 'servix.service'], { stdio: 'ignore' });
+      // systemd is authoritative here; do not start a second instance.
+      return 'systemd' as const;
+    } catch {
+      /* not installed as a service - fall through */
+    }
+  }
   const pid = runningPid();
   if (pid) {
     cmdStop();
     await new Promise((r) => setTimeout(r, 1200));
   }
-  if (process.platform === 'linux' && process.getuid?.() === 0) {
-    const { execFileSync } = await import('node:child_process');
-    try {
-      execFileSync('systemctl', ['restart', 'servix.service'], { stdio: 'ignore' });
-      info('systemd service restarted');
-      return;
-    } catch {
-      /* not installed as a service - fall through */
-    }
-  }
+  return 'cli' as const;
 }
 
 async function cmdRestart(): Promise<void> {
@@ -611,8 +616,19 @@ async function cmdUpdate(args: string[]): Promise<void> {
     // Always end with a fresh process: stop whatever is running (tracked or
     // not - e.g. systemd) and start the new build.
     info('Restarting the server...');
-    await stopEverything();
-    await cmdStart();
+    const mode = await stopEverything();
+    if (mode === 'systemd') {
+      // systemd owns the process: start it again through the unit.
+      const { execFileSync } = await import('node:child_process');
+      try {
+        execFileSync('systemctl', ['start', 'servix.service'], { stdio: 'ignore' });
+        ok('systemd service started');
+      } catch (e: any) {
+        fail(`could not start servix.service: ${e?.message ?? e}`);
+      }
+    } else {
+      await cmdStart();
+    }
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
