@@ -4,6 +4,7 @@ import { join, extname } from 'node:path';
 import type { ServixConfig, ServerConfig, LocationConfig } from '../config/types.ts';
 import { safeJoin } from '../security/pathguard.ts';
 import { findMatchingServer } from './matcher.ts';
+import { sendWelcomePage } from './welcome.ts';
 import { proxyRequest, proxyUpgrade } from './proxy.ts';
 import { LoadBalancer } from './balancer.ts';
 import { RateLimiter } from './ratelimit.ts';
@@ -353,10 +354,10 @@ export function createServixServer(context: ServerContext) {
     const serverMatch = findMatchingServer(config.servers, host);
 
     if (!serverMatch) {
-      recordError(404);
-      const e = ERRORS.notFound(host);
-      sendErrorPage(res, e.status, e.title, e.message);
-      context.onRequest?.({ timestamp: Date.now(), method: req.method ?? '', path: req.url ?? '/', status: 404, host, ip: clientIp, duration: Date.now() - start });
+      // Like nginx's default page: a friendly welcome instead of a bare 404,
+      // so the operator can see Servix is up and reach the dashboard.
+      sendWelcomePage(req, res, config);
+      context.onRequest?.({ timestamp: Date.now(), method: req.method ?? '', path: req.url ?? '/', status: 200, host, ip: clientIp, duration: Date.now() - start });
       return;
     }
 
