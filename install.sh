@@ -135,12 +135,18 @@ fi
 # a system Node may be a symlink into /usr/lib/node_modules.
 NODE_BIN="$(command -v node)"
 NODE_REAL="$(readlink -f "$NODE_BIN" 2>/dev/null || echo "$NODE_BIN")"
-# <prefix>/bin/node -> <prefix>
-NODE_PREFIX="$(dirname "$(dirname "$NODE_REAL")")"
+DIST_DIR="$(dirname "$NODE_REAL")"
+if [ -d "$DIST_DIR/lib/node_modules/npm" ]; then
+  NODE_PREFIX="$DIST_DIR"
+elif [ -d "$DIST_DIR/../lib/node_modules/npm" ]; then
+  NODE_PREFIX="$(cd "$DIST_DIR/.." && pwd)"
+else
+  NODE_PREFIX=""
+fi
 RUNTIME_DIR="$INSTALL_DIR/runtime"
 rm -rf "$RUNTIME_DIR"
 mkdir -p "$RUNTIME_DIR"
-if [ -d "$NODE_PREFIX/lib/node_modules/npm" ]; then
+if [ -n "$NODE_PREFIX" ]; then
   cp -R "$NODE_PREFIX/." "$RUNTIME_DIR/"
 else
   # Fallback: copy just the binary (npm then comes from the system).
