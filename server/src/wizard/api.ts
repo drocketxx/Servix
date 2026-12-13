@@ -500,7 +500,14 @@ export function createWizardApp(state: WizardState) {
       res.status(429).json({ error: 'Too many login attempts. Try again in 15 minutes.' });
       return;
     }
-    const cfg = getConfig();
+    // Read the config from disk: `servix repass` (and the installer) write
+    // servix.json directly, and the running process may not have reloaded it.
+    let cfg = getConfig();
+    try {
+      cfg = loadConfig().config;
+    } catch {
+      /* keep the in-memory config */
+    }
     const { password } = req.body ?? {};
     if (!isPasswordSet(cfg) || typeof password !== 'string') {
       res.status(400).json({ error: 'Invalid credentials' });

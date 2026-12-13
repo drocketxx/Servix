@@ -112,10 +112,11 @@ async function testLocal() {
 
     r = run(['repass', '--generate'], { env });
     const cfgAfter = JSON.parse(readFileSync(config, 'utf8'));
+    const generated = (/Password:\s*(\S+)/.exec(r.out) ?? [])[1] ?? '';
     record(
       'local',
       'repass --generate',
-      r.code === 0 && /Password:/.test(r.out) && Boolean(cfgAfter.admin?.password_hash),
+      r.code === 0 && Boolean(generated) && Boolean(cfgAfter.admin?.password_hash),
       '',
     );
 
@@ -137,6 +138,22 @@ async function testLocal() {
 
     const status = await (await fetch(`http://127.0.0.1:${port}/api/status`)).json();
     record('local', 'passwordSet after repass', status.passwordSet === true, JSON.stringify(status));
+
+    // The password printed by `repass` must work on the running server, and a
+    // wrong password must still be rejected.
+    const login = async (password) => {
+      const csrf = await fetch(`http://127.0.0.1:${port}/api/csrf`);
+      const token = (await csrf.json()).token;
+      const cookie = csrf.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
+      const res = await fetch(`http://127.0.0.1:${port}/api/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-csrf-token': token, cookie },
+        body: JSON.stringify({ password }),
+      });
+      return res.status;
+    };
+    record('local', 'login with repass password', (await login(generated)) === 200, '');
+    record('local', 'login rejects a wrong password', (await login('definitely-wrong') === 401), '');
 
     r = run(['logs'], { env });
     record('local', 'logs', r.code === 0 && /servix/.test(r.out), '');
