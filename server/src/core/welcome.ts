@@ -4,7 +4,11 @@ import type { ServixConfig } from '../config/types.ts';
 /**
  * Default page for a hostname that has no server block — like nginx's
  * "Welcome to nginx!" page. It tells the operator that Servix is running and
- * links to the dashboard, instead of a bare 404.
+ * links to the docs, instead of a bare 404.
+ *
+ * The page is PUBLIC (any attacker-controlled Host header reaches it), so it
+ * must never print the dashboard path, config paths, versions, or any
+ * configured domain names — only the number of configured domains.
  */
 
 function escapeHtml(value: string): string {
@@ -25,69 +29,179 @@ function cleanHost(req: IncomingMessage): string {
 
 export function sendWelcomePage(req: IncomingMessage, res: ServerResponse, config: ServixConfig): void {
   const host = cleanHost(req);
-  // The dashboard path is intentionally NOT printed: this page is public (any
-  // Host header), and exposing the admin URL helps an attacker find it.
   const domains = (config.servers ?? []).length;
+  const hostLabel = escapeHtml(host || 'this host');
+  const domainWord = domains === 1 ? 'domain' : 'domains';
 
   const html = `<!doctype html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Servix</title>
+<meta name="color-scheme" content="dark light">
+<meta name="robots" content="noindex, nofollow">
+<title>Servix is running</title>
 <style>
-  :root { color-scheme: dark; }
-  * { box-sizing: border-box; }
+  :root {
+    color-scheme: dark;
+    --bg: #0f172a;
+    --card: #1e293b;
+    --border: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #14b8a6;
+    --accent-soft: rgba(20, 184, 166, .12);
+    --code-bg: #0b1220;
+    --shadow: 0 30px 60px -20px rgba(0, 0, 0, .65);
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      color-scheme: light;
+      --bg: #f1f5f9;
+      --card: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #52627a;
+      --accent: #0f766e;
+      --accent-soft: rgba(15, 118, 110, .10);
+      --code-bg: #f1f5f9;
+      --shadow: 0 24px 48px -24px rgba(15, 23, 42, .25);
+    }
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
   body {
-    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
-    background: #0f172a; color: #e2e8f0;
-    font-family: Inter, "Noto Sans Thai", system-ui, -apple-system, "Segoe UI", sans-serif;
-    padding: 24px;
+    margin: 0; min-height: 100vh;
+    display: flex; align-items: center; justify-content: center;
+    background:
+      radial-gradient(1100px 520px at 50% -10%, var(--accent-soft), transparent 70%),
+      var(--bg);
+    color: var(--text);
+    font: 15px/1.6 Inter, "Noto Sans Thai", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    padding: clamp(16px, 4vw, 40px);
   }
   .card {
-    width: 100%; max-width: 560px; border: 1px solid #334155; border-radius: 16px;
-    background: #1e293b; padding: 32px; box-shadow: 0 25px 50px -12px rgba(0,0,0,.6);
+    width: 100%; max-width: 640px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    box-shadow: var(--shadow);
+    padding: clamp(22px, 5vw, 40px);
   }
-  .logo { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; }
-  .logo svg { width: 40px; height: 40px; color: #14b8a6; }
-  h1 { margin: 0; font-size: 22px; letter-spacing: -.01em; }
-  .sub { margin: 4px 0 0; color: #94a3b8; font-size: 13px; }
-  p { color: #cbd5e1; font-size: 14px; line-height: 1.7; }
-  code { background: #0b1220; border: 1px solid #334155; border-radius: 6px; padding: 2px 6px; font-size: 12px; }
-  .actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 20px 0 0; }
-  a.btn {
-    display: inline-flex; align-items: center; gap: 8px; text-decoration: none;
-    border-radius: 10px; padding: 10px 16px; font-size: 14px; font-weight: 600;
+  .brand { display: flex; align-items: center; gap: 14px; }
+  .mark {
+    flex: none; width: 52px; height: 52px; border-radius: 14px;
+    display: grid; place-items: center;
+    background: var(--accent-soft);
+    border: 1px solid var(--border);
+    color: var(--accent);
   }
-  a.primary { background: #14b8a6; color: #0b1220; }
-  a.primary:hover { background: #2dd4bf; }
-  a.ghost { border: 1px solid #334155; color: #cbd5e1; }
-  a.ghost:hover { border-color: #14b8a6; color: #14b8a6; }
-  .meta { margin-top: 22px; padding-top: 16px; border-top: 1px solid #334155; font-size: 12px; color: #64748b; }
-  .meta b { color: #94a3b8; font-weight: 600; }
+  .mark svg { width: 30px; height: 30px; }
+  h1 { margin: 0; font-size: clamp(20px, 4.5vw, 26px); line-height: 1.2; letter-spacing: -.02em; font-weight: 700; }
+  .sub { margin: 4px 0 0; color: var(--muted); font-size: 13.5px; }
+  .lead { margin: 20px 0 0; color: var(--text); opacity: .9; font-size: 14.5px; }
+  .features {
+    list-style: none; margin: 22px 0 0; padding: 0;
+    display: grid; gap: 10px;
+    grid-template-columns: 1fr;
+  }
+  .features li {
+    display: flex; align-items: center; gap: 10px;
+    padding: 11px 13px;
+    border: 1px solid var(--border); border-radius: 11px;
+    font-size: 13.5px; font-weight: 500;
+  }
+  .features svg { flex: none; width: 18px; height: 18px; color: var(--accent); }
+  .status {
+    margin: 22px 0 0; padding: 13px 15px;
+    border-radius: 11px; border: 1px solid var(--border);
+    background: var(--code-bg);
+    font-size: 13.5px; color: var(--muted);
+  }
+  .status code {
+    font: inherit; font-weight: 600; color: var(--text);
+    word-break: break-all;
+  }
+  .status .host { color: var(--accent); }
+  .status .count { display: block; margin-top: 4px; font-size: 12.5px; }
+  h2 { margin: 26px 0 10px; font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+  ol.steps { margin: 0; padding: 0 0 0 20px; color: var(--text); opacity: .92; font-size: 14px; }
+  ol.steps li { padding: 3px 0; }
+  ol.steps li::marker { color: var(--accent); font-weight: 700; }
+  footer {
+    margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--border);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 12.5px; color: var(--muted);
+  }
+  footer a { color: var(--accent); text-decoration: none; font-weight: 600; }
+  footer a:hover { text-decoration: underline; }
+  a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
+  @media (min-width: 560px) {
+    .features { grid-template-columns: repeat(3, 1fr); }
+    .features li { flex-direction: column; align-items: flex-start; gap: 8px; padding: 14px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+  }
 </style>
 </head>
 <body>
-  <main class="card">
-    <div class="logo">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M12 2 3 7v10l9 5 9-5V7l-9-5Z"/><path d="m3 7 9 5 9-5"/><path d="M12 12v10"/>
-      </svg>
-      <div>
-        <h1>Servix is running</h1>
-        <p class="sub">Web server &amp; reverse proxy</p>
+  <main class="card" aria-labelledby="title">
+    <header class="brand">
+      <div class="mark" aria-hidden="true">
+        <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M16 2.5 28 9v14L16 29.5 4 23V9Z"/>
+          <rect x="10.5" y="11" width="11" height="4" rx="1.2"/>
+          <rect x="10.5" y="17" width="11" height="4" rx="1.2"/>
+          <path d="M13 13h.01M13 19h.01"/>
+        </svg>
       </div>
-    </div>
-    <p>
-      No site is configured for <code>${escapeHtml(host || 'this host')}</code> yet.
-      Add a domain in the dashboard, then point DNS at this server.
+      <div>
+        <h1 id="title">Servix is running</h1>
+        <p class="sub">Self-hosted web server &amp; reverse proxy</p>
+      </div>
+    </header>
+
+    <p class="lead">
+      Servix is an open-source alternative to nginx and Apache for self-hosting.
+      It combines a reverse proxy, automatic HTTPS via Let's Encrypt or Cloudflare,
+      and one-click app deploys from GitHub — all managed from a single dashboard.
     </p>
-    <div class="actions">
-      <a class="btn ghost" href="https://github.com/drocketxx/Servix" target="_blank" rel="noopener noreferrer">Documentation</a>
-    </div>
-    <p class="meta">
-      <b>Configured domains:</b> ${domains}<br>
-      <b>Admin dashboard:</b> open it from the server itself (localhost) or an SSH tunnel.
+
+    <ul class="features" aria-label="Features">
+      <li>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h11"/><path d="m12 4 3 3-3 3"/><path d="M20 17H9"/><path d="m12 14-3 3 3 3"/></svg>
+        <span>Reverse proxy</span>
+      </li>
+      <li>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/><path d="M12 14v2"/></svg>
+        <span>Automatic HTTPS</span>
+      </li>
+      <li>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>
+        <span>Deploy from GitHub</span>
+      </li>
+    </ul>
+
+    <p class="status" role="status">
+      No site is configured for <code class="host">${hostLabel}</code>.
+      <span class="count">${domains} ${domainWord} currently configured on this server.</span>
     </p>
+
+    <section aria-labelledby="next">
+      <h2 id="next">Next steps</h2>
+      <ol class="steps">
+        <li>Open the dashboard from the server itself or through an SSH tunnel.</li>
+        <li>Add a domain and point it at your application.</li>
+        <li>Point your DNS records at this server.</li>
+      </ol>
+    </section>
+
+    <footer>
+      <span>Servix — self-hosted web server</span>
+      <a href="https://github.com/drocketxx/Servix" target="_blank" rel="noopener noreferrer">Documentation</a>
+    </footer>
   </main>
 </body>
 </html>`;
