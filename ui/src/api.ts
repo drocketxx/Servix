@@ -85,10 +85,15 @@ api.interceptors.response.use(
     // Session expired / revoked → send the user back to the login screen.
     if (error?.response?.status === 401) {
       authenticated = false
-      const path = window.location.pathname
-      if (!path.endsWith('/login') && !path.endsWith('/setup')) {
-        const base = path.replace(/\/[^/]*$/, '/')
-        window.location.assign(`${base}login`)
+      // Only redirect when the router is already on a login/setup screen.
+      // The SPA uses hash history (`/c0nfig#/login`), so the pathname is the
+      // base path — redirecting here would drop the `#` and land on
+      // `http://host/login` (404).
+      const hash = window.location.hash.replace(/^#/, '')
+      const onAuthScreen = hash.startsWith('/login') || hash.startsWith('/setup')
+      if (!onAuthScreen && hash) {
+        const base = window.location.pathname.replace(/\/[^/]*$/, '/')
+        window.location.assign(`${base}#/login`)
       }
     }
     return Promise.reject(error)
