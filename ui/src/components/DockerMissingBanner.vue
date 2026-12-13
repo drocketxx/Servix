@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { Icon } from '@iconify/vue'
 import { getSystemInfo, installDocker, type DockerInstallPlan } from '../api'
 
@@ -17,6 +17,26 @@ const result = ref<'idle' | 'ok' | 'failed'>('idle')
 const dismissed = ref(false)
 
 const canInstall = computed(() => plan.value?.supported === true)
+
+// Keep the log pinned to the newest line while the install runs.
+const logEl = ref<HTMLElement | null>(null)
+let pinnedToBottom = true
+
+function onLogScroll() {
+  const el = logEl.value
+  if (!el) return
+  pinnedToBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 24
+}
+
+watch(
+  () => log.value,
+  async () => {
+    if (!pinnedToBottom) return
+    await nextTick()
+    const el = logEl.value
+    if (el) el.scrollTop = el.scrollHeight
+  },
+)
 
 async function refresh() {
   loading.value = true
@@ -99,7 +119,11 @@ onMounted(refresh)
 
         <!-- Progress / result -->
         <div v-if="installing || log" class="mt-3">
-          <pre class="max-h-48 overflow-auto rounded-lg bg-black/40 p-3 font-mono text-[11px] leading-4 text-white/70">{{ log }}</pre>
+          <pre
+            ref="logEl"
+            @scroll="onLogScroll"
+            class="max-h-48 overflow-auto rounded-lg bg-black/40 p-3 font-mono text-[11px] leading-4 text-white/70"
+          >{{ log }}</pre>
         </div>
         <p v-if="result === 'ok'" class="mt-2 flex items-center gap-1.5 text-xs text-emerald-400">
           <Icon icon="mdi:check-circle" class="h-4 w-4" />
