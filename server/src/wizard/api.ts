@@ -406,10 +406,43 @@ export function createWizardApp(state: WizardState) {
   route('get', '/api/system', 'read', async (_req, res) => {
     try {
       const { collectSystemInfo } = await import('../system/info.ts');
-      res.json(await collectSystemInfo());
+      const info = await collectSystemInfo();
+      // Tell the UI whether Docker can be installed from here (Linux + root).
+      const { dockerInstallPlan } = await import('../deploy/install.ts');
+      if (!info.docker.available) {
+        (info.docker as any).install = dockerInstallPlan();
+      }
+      res.json(info);
     } catch (e: any) {
       res.status(500).json({ error: e?.message ?? 'Failed to collect system info' });
     }
+  });
+
+  // Install Docker on the host (Linux + root). Output is streamed as SSE.
+  app.get('/api/docker/install', requireAuth, requireScope('admin'), async (req, res) => {
+    const { dockerInstallPlan, installDocker } = await import('../deploy/install.ts');
+    const plan = dockerInstallPlan();
+    if (!plan.supported) {
+      res.status(400).json({ error: plan.reason ?? 'Docker cannot be installed automatically' });
+      return;
+    }
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    });
+    const send = (event: string, data: unknown) => {
+      try {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      } catch {
+        /* client gone */
+      }
+    };
+    send('start', { method: plan.method, command: plan.command });
+    const result = await installDocker((chunk) => send('log', { chunk }));
+    send('done', { ok: result.ok });
+    res.end();
   });
 
   // Runtime metrics (protected).

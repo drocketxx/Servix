@@ -10,6 +10,7 @@ import {
   getToken, type Application, type ApplicationEnv, type DockerPreset, type WebhookRepoState,
 } from '../api'
 import Sidebar from '../components/Sidebar.vue'
+import DockerMissingBanner from '../components/DockerMissingBanner.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 
 const router = useRouter()
@@ -711,6 +712,7 @@ onBeforeUnmount(() => {
 
       <div class="flex-1 overflow-y-auto">
         <main class="mx-auto w-full max-w-[1600px] p-4 sm:p-6">
+          <DockerMissingBanner />
           <p v-if="!loading && applications.length > 0" class="mb-3 flex items-start gap-2 rounded-lg border border-border/70 bg-bg/40 px-3 py-2 text-xs text-muted">
             <Icon icon="mdi:webhook" class="mt-0.5 h-3.5 w-3.5 shrink-0 text-cyan" />
             <span>Turn on <span class="font-medium text-white/80">Sync</span> to create a GitHub push webhook for that repository. Pushes to the app's branch then deploy automatically.</span>

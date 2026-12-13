@@ -7,6 +7,7 @@ import {
   subscribeStatusStream, type AppDeploymentState, type DeployStep,
 } from '../api'
 import Sidebar from '../components/Sidebar.vue'
+import DockerMissingBanner from '../components/DockerMissingBanner.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 
 const router = useRouter()
@@ -164,6 +165,7 @@ onBeforeUnmount(() => {
 
       <div class="flex-1 overflow-y-auto">
         <main class="mx-auto w-full max-w-[1600px] p-4 sm:p-6">
+          <DockerMissingBanner />
           <div v-if="loading" class="flex flex-col items-center justify-center gap-3 rounded-2xl border border-border/70 bg-bg/40 px-6 py-16 text-center">
             <Icon icon="mdi:loading" class="h-8 w-8 animate-spin text-cyan" />
             <p class="text-sm text-muted">Loading applications</p>

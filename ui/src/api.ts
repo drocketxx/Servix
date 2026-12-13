@@ -590,8 +590,52 @@ export interface SystemInfo {
     containers: { total: number; running: number; paused: number; stopped: number } | null
     images: number | null
     error?: string
+    /** Present when Docker is missing: whether it can be installed from here. */
+    install?: DockerInstallPlan
   }
   timestamp: number
+}
+
+export interface DockerInstallPlan {
+  supported: boolean
+  reason?: string
+  method?: string
+  command?: string
+}
+
+export interface DockerInstallEvent {
+  event: 'start' | 'log' | 'done'
+  data: { method?: string; command?: string; chunk?: string; ok?: boolean }
+}
+
+/**
+ * Install Docker on the host (Linux + root). Streams the command output as SSE.
+ * Resolves with `ok: false` when the install fails.
+ */
+export function installDocker(onEvent: (e: DockerInstallEvent) => void): Promise<{ ok: boolean }> {
+  return new Promise((resolve) => {
+    const source = new EventSource('/api/docker/install', { withCredentials: true })
+    let settled = false
+    const finish = (ok: boolean) => {
+      if (settled) return
+      settled = true
+      source.close()
+      resolve({ ok })
+    }
+    for (const name of ['start', 'log', 'done'] as const) {
+      source.addEventListener(name, (ev) => {
+        let data: any = {}
+        try {
+          data = JSON.parse((ev as MessageEvent).data)
+        } catch {
+          /* ignore malformed */
+        }
+        onEvent({ event: name, data })
+        if (name === 'done') finish(Boolean(data.ok))
+      })
+    }
+    source.onerror = () => finish(false)
+  })
 }
 
 export async function getSystemInfo(): Promise<SystemInfo> {
