@@ -1,4 +1,4 @@
-﻿# Servix installer (Windows)
+# Servix installer (Windows)
 #
 #   irm https://raw.githubusercontent.com/drocketxx/Servix/main/install.ps1 | iex
 #
