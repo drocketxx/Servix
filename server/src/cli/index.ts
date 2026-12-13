@@ -198,6 +198,28 @@ function cmdStop(): void {
   wait();
 }
 
+/**
+ * Stop every Servix instance for this install: the tracked PID, and (on Linux)
+ * a systemd unit. Used by `update` so the new build always runs.
+ */
+async function stopEverything(): Promise<void> {
+  const pid = runningPid();
+  if (pid) {
+    cmdStop();
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+  if (process.platform === 'linux' && process.getuid?.() === 0) {
+    const { execFileSync } = await import('node:child_process');
+    try {
+      execFileSync('systemctl', ['restart', 'servix.service'], { stdio: 'ignore' });
+      info('systemd service restarted');
+      return;
+    } catch {
+      /* not installed as a service - fall through */
+    }
+  }
+}
+
 async function cmdRestart(): Promise<void> {
   if (runningPid()) {
     cmdStop();
@@ -540,10 +562,11 @@ async function cmdUpdate(args: string[]): Promise<void> {
     runNpm(['run', 'build']);
     ok(`Servix updated to ${tag}`);
 
-    if (runningPid()) {
-      info('Restarting the server...');
-      cmdRestart();
-    }
+    // Always end with a fresh process: stop whatever is running (tracked or
+    // not - e.g. systemd) and start the new build.
+    info('Restarting the server...');
+    await stopEverything();
+    await cmdStart();
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
