@@ -581,18 +581,22 @@ async function cmdUpdate(args: string[]): Promise<void> {
         return;
       }
       // npm ships as runtime/bin/npm (tarball) or runtime/npm (copied layout).
+      // Both are shell scripts that start with `#!/usr/bin/env node`, so run
+      // them with the bundled Node and put its directory on PATH.
       const npmCandidates = [
         join(INSTALL_ROOT, 'runtime', 'bin', 'npm'),
         join(INSTALL_ROOT, 'runtime', 'npm'),
       ];
       const bundledNpm = npmCandidates.find((p) => existsSync(p));
-      const npmBin = bundledNpm ?? 'npm';
+      const nodeDir = join(INSTALL_ROOT, 'runtime', 'bin');
       const env = { ...process.env };
       if (bundledNpm) {
-        const nodeDir = dirname(bundledNpm);
-        env.PATH = `${nodeDir}:${env.PATH ?? ''}`;
+        const nodeBin = [join(nodeDir, 'node'), join(INSTALL_ROOT, 'runtime', 'node')].find((p) => existsSync(p)) ?? process.execPath;
+        env.PATH = `${dirname(nodeBin)}:${env.PATH ?? ''}`;
+        execFileSync(nodeBin, [bundledNpm, ...args], { cwd: INSTALL_ROOT, stdio: 'inherit', env });
+        return;
       }
-      execFileSync(npmBin, args, { cwd: INSTALL_ROOT, stdio: 'inherit', env });
+      execFileSync('npm', args, { cwd: INSTALL_ROOT, stdio: 'inherit', env });
     };
     info('Installing dependencies...');
     runNpm(['ci', '--no-audit', '--no-fund']);
