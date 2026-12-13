@@ -100,15 +100,26 @@ try {
     Write-Ok 'Kept existing servix.json'
   }
 
+  # --- bundled Node runtime ---------------------------------------------------
+  # Copy the Node used to build into the install so `servix` never depends on a
+  # system Node again.
+  $runtimeDir = Join-Path $InstallDir 'runtime'
+  if (Test-Path $runtimeDir) { Remove-Item $runtimeDir -Recurse -Force }
+  New-Item -ItemType Directory -Path $runtimeDir -Force | Out-Null
+  Copy-Item (Join-Path (Split-Path (Get-Command node).Source) '*') $runtimeDir -Recurse -Force
+  $bundledNode = Join-Path $runtimeDir 'node.exe'
+  if (-not (Test-Path $bundledNode)) { Stop-WithError 'Could not bundle the Node runtime' }
+  Write-Ok "Bundled Node $(& $bundledNode -v) into $runtimeDir"
+
   # --- launcher --------------------------------------------------------------
   $binDir = Join-Path $env:LOCALAPPDATA 'Servix\bin'
   New-Item -ItemType Directory -Path $binDir -Force | Out-Null
   $launcher = Join-Path $binDir 'servix.cmd'
   $launcherBody = @(
     '@echo off',
-    "REM Servix launcher - the CLI lives in the install directory",
+    "REM Servix launcher - uses the bundled Node runtime (no system Node needed)",
     "if not defined SERVIX_CONFIG set `"SERVIX_CONFIG=$InstallDir\servix.json`"",
-    "node `"$InstallDir\server\dist\cli\index.js`" %*"
+    "`"$bundledNode`" `"$InstallDir\server\dist\cli\index.js`" %*"
   ) -join "`r`n"
   Set-Content -Path $launcher -Value $launcherBody -Encoding ascii
   Write-Ok "Installed launcher: $launcher"
@@ -116,7 +127,7 @@ try {
   $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
   if ($userPath -notlike "*$binDir*") {
     [Environment]::SetEnvironmentVariable('Path', "$userPath;$binDir", 'User')
-    Write-Warn2 "Added $binDir to your PATH - open a new terminal to use 'servix'"
+    Write-Ok "Added $binDir to your PATH"
   }
 
   # --- make the command usable in this session -------------------------------

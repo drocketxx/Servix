@@ -36,18 +36,40 @@ need curl
 need git
 need tar
 
-# Node.js >= 22 (Servix uses modern Node APIs and .ts entrypoints in dev)
-if ! command -v node >/dev/null 2>&1; then
-  die "Node.js 22+ is required. Install it from https://nodejs.org or run: curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.42.0/install.sh | bash && nvm install 22"
-fi
-NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
-[ "$NODE_MAJOR" -ge "$NODE_MIN_MAJOR" ] || die "Node.js $NODE_MIN_MAJOR+ required (found $(node -v)). Upgrade with: nvm install 22 && nvm use 22"
-need npm
-ok "Node.js $(node -v), npm $(npm -v)"
+# --- Node.js -----------------------------------------------------------------
+# Servix bundles its own Node runtime, so the user does not need Node installed.
+# A system Node 22+ is only used (and only needed) to build from source.
+NODE_VERSION="${SERVIX_NODE_VERSION:-22.18.0}"
+NODE_OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+case "$(uname -m)" in
+  x86_64|amd64) NODE_ARCH=x64 ;;
+  aarch64|arm64) NODE_ARCH=arm64 ;;
+  armv7l) NODE_ARCH=armv7l ;;
+  ppc64le) NODE_ARCH=ppc64le ;;
+  *) die "unsupported CPU architecture: $(uname -m)" ;;
+esac
 
+SYSTEM_NODE_OK=0
+if command -v node >/dev/null 2>&1; then
+  NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+  if [ "${NODE_MAJOR:-0}" -ge "$NODE_MIN_MAJOR" ] && command -v npm >/dev/null 2>&1; then
+    SYSTEM_NODE_OK=1
+  fi
+fi
 # --- download ----------------------------------------------------------------
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
+
+if [ "$SYSTEM_NODE_OK" -ne 1 ]; then
+  info "Downloading a private Node $NODE_VERSION..."
+  NODE_TARBALL="node-v$NODE_VERSION-$NODE_OS-$NODE_ARCH.tar.gz"
+  NODE_URL="https://nodejs.org/dist/v$NODE_VERSION/$NODE_TARBALL"
+  curl -fsSL "$NODE_URL" -o "$TMP_DIR/$NODE_TARBALL" || die "could not download Node from $NODE_URL"
+  tar -xzf "$TMP_DIR/$NODE_TARBALL" -C "$TMP_DIR"
+  export PATH="$TMP_DIR/node-v$NODE_VERSION-$NODE_OS-$NODE_ARCH/bin:$PATH"
+  ok "Node.js $(node -v) (private copy)"
+fi
+
 
 info "Downloading Servix ($VERSION)..."
 if [ "$VERSION" = "main" ]; then
@@ -93,15 +115,28 @@ JSON
 else
   ok "Kept existing servix.json"
 fi
+# --- bundled Node runtime ----------------------------------------------------
+# Copy the Node we built with into the install so `servix` never depends on a
+# system Node again (updates can rebuild with it too).
+NODE_BIN="$(command -v node)"
+NODE_BIN_DIR="$(dirname "$(readlink -f "$NODE_BIN" 2>/dev/null || echo "$NODE_BIN")")"
+RUNTIME_DIR="$INSTALL_DIR/runtime"
+rm -rf "$RUNTIME_DIR"
+mkdir -p "$RUNTIME_DIR"
+cp -R "$NODE_BIN_DIR/." "$RUNTIME_DIR/"
+BUNDLED_NODE="$RUNTIME_DIR/bin/node"
+[ -x "$BUNDLED_NODE" ] || BUNDLED_NODE="$RUNTIME_DIR/node"
+[ -x "$BUNDLED_NODE" ] || die "could not bundle the Node runtime"
+ok "Bundled Node $( "$BUNDLED_NODE" -v ) into $RUNTIME_DIR"
 
 # --- launcher ----------------------------------------------------------------
 BIN_DIR="${SERVIX_BIN_DIR:-$HOME/.local/bin}"
 mkdir -p "$BIN_DIR"
 cat > "$BIN_DIR/servix" <<LAUNCHER
 #!/usr/bin/env bash
-# Servix launcher - the CLI lives in the install directory
+# Servix launcher - uses the bundled Node runtime (no system Node needed)
 export SERVIX_CONFIG="\${SERVIX_CONFIG:-$INSTALL_DIR/servix.json}"
-exec node "$INSTALL_DIR/server/dist/cli/index.js" "\$@"
+exec "$BUNDLED_NODE" "$INSTALL_DIR/server/dist/cli/index.js" "\$@"
 LAUNCHER
 chmod +x "$BIN_DIR/servix"
 ok "Installed launcher: $BIN_DIR/servix"
@@ -124,7 +159,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=$INSTALL_DIR
-ExecStart=$(command -v node) $INSTALL_DIR/server/dist/index.js
+ExecStart=$BUNDLED_NODE $INSTALL_DIR/server/dist/index.js
 Restart=always
 RestartSec=3
 AmbientCapabilities=CAP_NET_BIND_SERVICE
@@ -140,10 +175,26 @@ UNIT
   fi
 fi
 
+# --- start -------------------------------------------------------------------
+# Start in the background and wait for the API to answer (best effort).
+PORT="${SERVIX_PORT:-80}"
+if "$BIN_DIR/servix" start >/dev/null 2>&1; then
+  READY=0
+  for _ in $(seq 1 20); do
+    sleep 0.5
+    if curl -fsS "http://127.0.0.1:$PORT/api/status" >/dev/null 2>&1; then READY=1; break; fi
+  done
+  if [ "$READY" -eq 1 ]; then ok "Servix is running"; else warn "Server did not answer yet - check: servix logs"; fi
+else
+  warn "Could not start automatically (ports 80/443 need root). Run: sudo servix start"
+fi
+
+WIZARD_PATH="$("$BUNDLED_NODE" -e "const fs=require('fs');try{const c=JSON.parse(fs.readFileSync(process.env.SERVIX_CONFIG,'utf8'));console.log((c.wizard&&c.wizard.path)||'/c0nfig')}catch{console.log('/c0nfig')}" 2>/dev/null || echo /c0nfig)"
 # --- done --------------------------------------------------------------------
 printf '\n%s%sServix is installed%s\n\n' "$BOLD" "$GREEN" "$RESET"
-printf '  Start:   %sservix%s\n' "$CYAN" "$RESET"
-printf '  Dashboard: %shttp://localhost/c0nfig%s (set the admin password on first run)\n' "$CYAN" "$RESET"
-printf '  Config:  %s%s/servix.json%s\n\n' "$DIM" "$INSTALL_DIR" "$RESET"
+printf '  Dashboard: %shttp://localhost:%s%s%s (set the admin password on first run)\n' "$CYAN" "$PORT" "$WIZARD_PATH" "$RESET"
+printf '  Config:    %s%s/servix.json%s\n' "$DIM" "$INSTALL_DIR" "$RESET"
+printf '  Node:      %s%s%s (bundled)\n' "$DIM" "$BUNDLED_NODE" "$RESET"
+printf '  Commands:  %sservix status | logs | stop | restart | update%s\n\n' "$CYAN" "$RESET"
 printf '  Tip: ports 80/443 need root (or CAP_NET_BIND_SERVICE).\n'
 printf '       Use SERVIX_PORT=8080 SERVIX_HTTPS_PORT=8443 to test without root.\n\n'

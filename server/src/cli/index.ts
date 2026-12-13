@@ -101,7 +101,11 @@ function cmdStart(): void {
   const cfg = loadCfg();
   mkdirSync(STATE_DIR, { recursive: true });
   const out = openSync(LOG_FILE, 'a');
-  const child = spawn(process.execPath, [serverEntry()], {
+  // Prefer the Node runtime bundled by the installer so the server keeps
+  // running even if the system Node is removed or upgraded.
+  const bundled = join(INSTALL_ROOT, 'runtime', 'bin', 'node');
+  const nodeBin = existsSync(bundled) ? bundled : process.execPath;
+  const child = spawn(nodeBin, [serverEntry()], {
     cwd: dirname(CONFIG_PATH),
     detached: true,
     stdio: ['ignore', out, out],
