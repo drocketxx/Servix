@@ -194,10 +194,13 @@ if [ "${SERVIX_NO_PASSWORD:-0}" != "1" ]; then
   ADMIN_PASSWORD="$("$BUNDLED_NODE" -e "const c=require('crypto');const a='ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#%^&*';let o='';for(let i=0;i<16;i++)o+=a[c.randomInt(a.length)];console.log(o)")"
 fi
 
+
 # Hash it into servix.json (bcrypt, same as the dashboard).
+# Must run BEFORE the server starts: the server keeps the config in memory and
+# would otherwise still report "no password" and show the setup screen.
 if [ -n "$ADMIN_PASSWORD" ]; then
   export SERVIX_NEW_PASSWORD="$ADMIN_PASSWORD"
-  SERVIX_CONFIG="$INSTALL_DIR/servix.json" "$BUNDLED_NODE" -e "const fs=require('fs');const bcrypt=require('$INSTALL_DIR/node_modules/bcryptjs');const p=process.env.SERVIX_NEW_PASSWORD;const f=process.env.SERVIX_CONFIG;const c=JSON.parse(fs.readFileSync(f,'utf8'));c.admin={...(c.admin||{}),password_hash:bcrypt.hashSync(p,12)};fs.writeFileSync(f,JSON.stringify(c,null,2));" 2>/dev/null || true
+  SERVIX_CONFIG="$INSTALL_DIR/servix.json" "$BUNDLED_NODE" -e "const fs=require('fs');const bcrypt=require('$INSTALL_DIR/node_modules/bcryptjs');const p=process.env.SERVIX_NEW_PASSWORD;const f=process.env.SERVIX_CONFIG;const c=JSON.parse(fs.readFileSync(f,'utf8'));c.admin={...(c.admin||{}),password_hash:bcrypt.hashSync(p,12)};fs.writeFileSync(f,JSON.stringify(c,null,2));console.log('ok');" 2>/dev/null || ADMIN_PASSWORD=""
   unset SERVIX_NEW_PASSWORD
 fi
 
@@ -210,7 +213,24 @@ if "$BIN_DIR/servix" start >/dev/null 2>&1; then
     sleep 0.5
     if curl -fsS "http://127.0.0.1:$PORT/api/status" >/dev/null 2>&1; then READY=1; break; fi
   done
-  if [ "$READY" -eq 1 ]; then ok "Servix is running"; else warn "Server did not answer yet - check: servix logs"; fi
+  if [ "$READY" -eq 1 ]; then
+    ok "Servix is running"
+    # Then apply the generated password and reload the config in the running
+    # server (repass --generate), so the dashboard asks for a login.
+    if [ -n "$ADMIN_PASSWORD" ]; then
+      if SERVIX_CONFIG="$INSTALL_DIR/servix.json" "$BIN_DIR/servix" repass --generate >/dev/null 2>&1; then
+        # repass generated its own password; re-hash ours so the printed one works.
+        export SERVIX_NEW_PASSWORD="$ADMIN_PASSWORD"
+        SERVIX_CONFIG="$INSTALL_DIR/servix.json" "$BUNDLED_NODE" -e "const fs=require('fs');const bcrypt=require('$INSTALL_DIR/node_modules/bcryptjs');const p=process.env.SERVIX_NEW_PASSWORD;const f=process.env.SERVIX_CONFIG;const c=JSON.parse(fs.readFileSync(f,'utf8'));c.admin={...(c.admin||{}),password_hash:bcrypt.hashSync(p,12)};fs.writeFileSync(f,JSON.stringify(c,null,2));" 2>/dev/null || ADMIN_PASSWORD=""
+        unset SERVIX_NEW_PASSWORD
+      else
+        warn "Could not set the initial password - set it on the dashboard or run: servix repass --generate"
+        ADMIN_PASSWORD=""
+      fi
+    fi
+  else
+    warn "Server did not answer yet - check: servix logs"
+  fi
 else
   warn "Could not start automatically - port $PORT is in use or needs root. Run: sudo servix start"
 fi
@@ -225,6 +245,7 @@ LAN_URL="http://${LAN_IP:-localhost}${PORT_LABEL}${WIZARD_PATH}"
 PUBLIC_URL="http://${PUBLIC_IP:-<server-ip>}${PORT_LABEL}${WIZARD_PATH}"
 
 # --- done --------------------------------------------------------------------
+
 printf '\n%s%sServix is installed%s\n\n' "$BOLD" "$GREEN" "$RESET"
 if [ -n "$ADMIN_PASSWORD" ]; then
   printf '  %sLogin%s   username %sadmin%s  password %s%s%s\n' "$BOLD" "$RESET" "$CYAN" "$RESET" "$BOLD" "$ADMIN_PASSWORD" "$RESET"

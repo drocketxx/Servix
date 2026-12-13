@@ -138,8 +138,25 @@ try {
   }
 
   # --- admin password ---------------------------------------------------------
-  # Generate a first password so the dashboard is usable immediately.
+  # Generate a first password so the dashboard is usable immediately. It is
+  # applied AFTER the server starts (see below) so the running process reloads
+  # the config; otherwise it would still show the first-run setup screen.
   $adminPassword = ''
+  $hashScript = Join-Path $temp 'hash-password.cjs'
+  @'
+const bcrypt = require(process.argv[2]);
+console.log(bcrypt.hashSync(process.env.SERVIX_NEW_PASSWORD, 12));
+'@ | Set-Content -Path $hashScript -Encoding ascii
+  function Set-AdminPassword([string]$password) {
+    $env:SERVIX_NEW_PASSWORD = $password
+    $hash = & node $hashScript (Join-Path $InstallDir 'node_modules\bcryptjs') 2>$null
+    Remove-Item Env:SERVIX_NEW_PASSWORD -ErrorAction SilentlyContinue
+    if ($LASTEXITCODE -ne 0 -or -not $hash) { return $false }
+    $cfg = Get-Content $configPath -Raw | ConvertFrom-Json
+    $cfg | Add-Member -NotePropertyName admin -NotePropertyValue ([pscustomobject]@{ password_hash = "$hash".Trim() }) -Force
+    $cfg | ConvertTo-Json -Depth 10 | Set-Content -Path $configPath -Encoding utf8
+    return $true
+  }
   if ($env:SERVIX_NO_PASSWORD -ne '1') {
     Add-Type -AssemblyName System.Security
     $alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#%^&*'
@@ -148,21 +165,7 @@ try {
     $rng.GetBytes($bytes)
     $rng.Dispose()
     $adminPassword = -join ($bytes | ForEach-Object { $alphabet[$_ % $alphabet.Length] })
-    $env:SERVIX_NEW_PASSWORD = $adminPassword
-    $hashScript = Join-Path $temp 'hash-password.cjs'
-    @'
-const bcrypt = require(process.argv[2]);
-console.log(bcrypt.hashSync(process.env.SERVIX_NEW_PASSWORD, 12));
-'@ | Set-Content -Path $hashScript -Encoding ascii
-    $hash = & node $hashScript (Join-Path $InstallDir 'node_modules\bcryptjs') 2>$null
-    Remove-Item Env:SERVIX_NEW_PASSWORD -ErrorAction SilentlyContinue
-    if ($LASTEXITCODE -eq 0 -and $hash) {
-      $cfg = Get-Content $configPath -Raw | ConvertFrom-Json
-      $cfg | Add-Member -NotePropertyName admin -NotePropertyValue ([pscustomobject]@{ password_hash = "$hash".Trim() }) -Force
-      $cfg | ConvertTo-Json -Depth 10 | Set-Content -Path $configPath -Encoding utf8
-    } else {
-      $adminPassword = ''
-    }
+    if (-not (Set-AdminPassword $adminPassword)) { $adminPassword = '' }
   }
 
   # --- make the command usable in this session -------------------------------
@@ -194,6 +197,13 @@ console.log(bcrypt.hashSync(process.env.SERVIX_NEW_PASSWORD, 12));
       } catch { }
     }
     if (-not $ready) { Write-Warn2 'The server did not answer yet - check "servix logs".' }
+    # Apply the generated password now that the server is up: `repass` makes the
+    # running process reload the config, then we store our own hash again.
+    if ($adminPassword) {
+      $env:SERVIX_CONFIG = $configPath
+      & node $cli repass --generate | Out-Null
+      if (-not (Set-AdminPassword $adminPassword)) { $adminPassword = '' }
+    }
   }
 
   # --- done ------------------------------------------------------------------
