@@ -25,11 +25,11 @@ function cleanHost(req: IncomingMessage): string {
 
 export function sendWelcomePage(req: IncomingMessage, res: ServerResponse, config: ServixConfig): void {
   const host = cleanHost(req);
-  const dashboardPath = config.wizard.path || '/c0nfig';
+  // The dashboard path is intentionally NOT printed: this page is public (any
+  // Host header), and exposing the admin URL helps an attacker find it.
   const domains = (config.servers ?? []).length;
 
   const html = `<!doctype html>
-<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -82,12 +82,11 @@ export function sendWelcomePage(req: IncomingMessage, res: ServerResponse, confi
       Add a domain in the dashboard, then point DNS at this server.
     </p>
     <div class="actions">
-      <a class="btn primary" href="${escapeHtml(dashboardPath)}">Open dashboard</a>
       <a class="btn ghost" href="https://github.com/drocketxx/Servix" target="_blank" rel="noopener noreferrer">Documentation</a>
     </div>
     <p class="meta">
       <b>Configured domains:</b> ${domains}<br>
-      <b>Dashboard:</b> <code>${escapeHtml(dashboardPath)}</code>
+      <b>Admin dashboard:</b> open it from the server itself (localhost) or an SSH tunnel.
     </p>
   </main>
 </body>
