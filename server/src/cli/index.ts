@@ -151,8 +151,8 @@ async function cmdStart(): Promise<void> {
   const out = openSync(LOG_FILE, 'a');
   // Prefer the Node runtime bundled by the installer so the server keeps
   // running even if the system Node is removed or upgraded.
-  const bundled = join(INSTALL_ROOT, 'runtime', 'bin', 'node');
-  const nodeBin = existsSync(bundled) ? bundled : process.execPath;
+  const bundled = [join(INSTALL_ROOT, 'runtime', 'bin', 'node'), join(INSTALL_ROOT, 'runtime', 'node')].find((p) => existsSync(p));
+  const nodeBin = bundled ?? process.execPath;
   const child = spawn(nodeBin, [serverEntry()], {
     cwd: dirname(CONFIG_PATH),
     detached: true,
@@ -570,15 +570,24 @@ async function cmdUpdate(args: string[]): Promise<void> {
       }
     }
 
-    // npm is a .cmd shim on Windows, which spawnSync cannot execute directly,
-    // so invoke it through cmd.exe there (one fixed command line, no shell).
-    const runNpm = (args: string[]) =>
-      process.platform === 'win32'
-        ? execFileSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `npm ${args.join(' ')}`], {
-            cwd: INSTALL_ROOT,
-            stdio: 'inherit',
-          })
-        : execFileSync('npm', args, { cwd: INSTALL_ROOT, stdio: 'inherit' });
+    // npm is a .cmd shim on Windows (needs cmd.exe) and lives next to the
+    // bundled Node on Linux, where it is not always on PATH.
+    const runNpm = (args: string[]) => {
+      if (process.platform === 'win32') {
+        execFileSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `npm ${args.join(' ')}`], {
+          cwd: INSTALL_ROOT,
+          stdio: 'inherit',
+        });
+        return;
+      }
+      const bundledNpm = join(INSTALL_ROOT, 'runtime', 'bin', 'npm');
+      const npmBin = existsSync(bundledNpm) ? bundledNpm : 'npm';
+      const env = { ...process.env };
+      if (existsSync(bundledNpm)) {
+        env.PATH = `${join(INSTALL_ROOT, 'runtime', 'bin')}:${env.PATH ?? ''}`;
+      }
+      execFileSync(npmBin, args, { cwd: INSTALL_ROOT, stdio: 'inherit', env });
+    };
     info('Installing dependencies...');
     runNpm(['ci', '--no-audit', '--no-fund']);
     info('Building...');

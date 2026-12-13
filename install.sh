@@ -142,8 +142,12 @@ BUNDLED_NODE="$RUNTIME_DIR/bin/node"
 ok "Bundled Node $( "$BUNDLED_NODE" -v ) into $RUNTIME_DIR"
 
 # --- launcher ----------------------------------------------------------------
-BIN_DIR="${SERVIX_BIN_DIR:-$HOME/.local/bin}"
-mkdir -p "$BIN_DIR"
+if [ "$(id -u)" -eq 0 ] && [ -z "${SERVIX_BIN_DIR:-}" ]; then
+  # Root installs go to /usr/local/bin (already on PATH for every shell).
+  BIN_DIR=/usr/local/bin
+else
+  BIN_DIR="${SERVIX_BIN_DIR:-$HOME/.local/bin}"
+fi
 cat > "$BIN_DIR/servix" <<LAUNCHER
 #!/usr/bin/env bash
 # Servix launcher - uses the bundled Node runtime (no system Node needed)
