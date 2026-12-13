@@ -127,15 +127,25 @@ JSON
 else
   ok "Kept existing servix.json"
 fi
+
 # --- bundled Node runtime ----------------------------------------------------
-# Copy the Node we built with into the install so `servix` never depends on a
-# system Node again (updates can rebuild with it too).
+# Copy the whole Node distribution (bin/node, lib/node_modules/npm, ...) so
+# `servix` never depends on a system Node again (updates rebuild with it too).
+# Resolve symlinks: a private tarball Node keeps its files in the same dir, but
+# a system Node may be a symlink into /usr/lib/node_modules.
 NODE_BIN="$(command -v node)"
-NODE_BIN_DIR="$(dirname "$(readlink -f "$NODE_BIN" 2>/dev/null || echo "$NODE_BIN")")"
+NODE_REAL="$(readlink -f "$NODE_BIN" 2>/dev/null || echo "$NODE_BIN")"
+# <prefix>/bin/node -> <prefix>
+NODE_PREFIX="$(dirname "$(dirname "$NODE_REAL")")"
 RUNTIME_DIR="$INSTALL_DIR/runtime"
 rm -rf "$RUNTIME_DIR"
 mkdir -p "$RUNTIME_DIR"
-cp -R "$NODE_BIN_DIR/." "$RUNTIME_DIR/"
+if [ -d "$NODE_PREFIX/lib/node_modules/npm" ]; then
+  cp -R "$NODE_PREFIX/." "$RUNTIME_DIR/"
+else
+  # Fallback: copy just the binary (npm then comes from the system).
+  cp "$NODE_REAL" "$RUNTIME_DIR/node"
+fi
 BUNDLED_NODE="$RUNTIME_DIR/bin/node"
 [ -x "$BUNDLED_NODE" ] || BUNDLED_NODE="$RUNTIME_DIR/node"
 [ -x "$BUNDLED_NODE" ] || die "could not bundle the Node runtime"
