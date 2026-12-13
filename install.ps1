@@ -119,17 +119,49 @@ try {
     Write-Warn2 "Added $binDir to your PATH - open a new terminal to use 'servix'"
   }
 
+  # --- make the command usable in this session -------------------------------
+  # Windows does not refresh PATH in an open terminal, so add it here too.
+  if (($env:Path -split ';') -notcontains $binDir) { $env:Path = "$binDir;$env:Path" }
+
+  # --- start ------------------------------------------------------------------
+  $cli = Join-Path $InstallDir 'server\dist\cli\index.js'
+  $port = if ($env:SERVIX_PORT) { [int]$env:SERVIX_PORT } else { 80 }
+  $wizardPath = '/c0nfig'
+  try { $cfgJson = Get-Content $configPath -Raw | ConvertFrom-Json; if ($cfgJson.wizard.path) { $wizardPath = $cfgJson.wizard.path } } catch { }
+  $started = $false
+  try {
+    & node $cli start | Out-Null
+    $started = $true
+  } catch {
+    Write-Warn2 'Could not start automatically. Run "servix start" from an elevated terminal.'
+  }
+  if ($started) {
+    $ready = $false
+    for ($i = 0; $i -lt 20; $i++) {
+      Start-Sleep -Milliseconds 500
+      try {
+        $null = Invoke-WebRequest -Uri "http://127.0.0.1:$port/api/status" -UseBasicParsing -TimeoutSec 2
+        $ready = $true
+        break
+      } catch { }
+    }
+    if (-not $ready) { Write-Warn2 'The server did not answer yet - check "servix logs".' }
+  }
+
   # --- done ------------------------------------------------------------------
   Write-Host ''
-  Write-Host 'Servix is installed' -ForegroundColor Green
+  Write-Host 'Servix is installed and running' -ForegroundColor Green
   Write-Host ''
-  Write-Host "  Start:     servix" -ForegroundColor Cyan
-  Write-Host '  Dashboard: http://localhost/c0nfig (set the admin password on first run)' -ForegroundColor Cyan
+  Write-Host "  Dashboard: http://localhost:$port$wizardPath" -ForegroundColor Cyan
+  Write-Host '             (set the admin password on first run)'
   Write-Host "  Config:    $configPath"
   Write-Host ''
-  Write-Host '  Tip: ports 80/443 may need an elevated terminal (Run as Administrator).'
-  Write-Host '       Use $env:SERVIX_PORT=8080 to test without elevation.'
+  Write-Host '  Commands:  servix status | logs | stop | restart | update' -ForegroundColor Cyan
+  Write-Host '  Tip: ports 80/443 need an elevated terminal (Run as Administrator).'
+  Write-Host '       Use $env:SERVIX_PORT=8080 before installing to try without elevation.'
   Write-Host ''
+  # Open the dashboard in the default browser (best effort).
+  try { Start-Process "http://localhost:$port$wizardPath" } catch { }
 } finally {
   Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue
 }
