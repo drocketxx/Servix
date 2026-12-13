@@ -1,0 +1,159 @@
+import acmeClient from 'acme-client';
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
+import { CertificateStore } from './store.ts';
+import { CloudflareClient } from '../cloudflare/client.ts';
+import { createDns01Challenge, cleanupDns01Challenge } from '../cloudflare/dns.ts';
+
+const { Client, crypto: acmeCrypto } = acmeClient as any;
+
+const DIRECTORY_URL = process.env.SERVIX_ACME_URL ?? 'https://acme-v02.api.letsencrypt.org/directory';
+const ACCOUNT_KEY_PATH = 'account-key.pem';
+
+interface AccountKey {
+  key: string;
+}
+
+/**
+ * ACME client for requesting Let's Encrypt certificates.
+ * Supports HTTP-01 (single domain) and DNS-01 (wildcard, via Cloudflare).
+ */
+export class AcmeManager {
+  private client: any = null;
+  private accountKey: Buffer | null = null;
+  private store: CertificateStore;
+  private accountDir: string;
+
+  constructor(store: CertificateStore, accountDir: string = '.acme') {
+    this.store = store;
+    this.accountDir = accountDir;
+    if (!existsSync(accountDir)) mkdirSync(accountDir, { recursive: true });
+  }
+
+  private async getClient(): Promise<any> {
+    if (this.client) return this.client;
+
+    const keyPath = join(this.accountDir, ACCOUNT_KEY_PATH);
+    if (!existsSync(keyPath)) {
+      // Generate the ACME account private key (RSA 2048)
+      const key = await acmeCrypto.createPrivateRsaKey(2048);
+      this.accountKey = Buffer.from(key);
+      writeFileSync(keyPath, key, 'utf-8');
+    } else {
+      this.accountKey = Buffer.from(readFileSync(keyPath, 'utf-8'));
+    }
+
+    if (!this.accountKey) {
+      throw new Error('Failed to load ACME account key');
+    }
+    const accountKey = this.accountKey;
+
+    this.client = new Client({
+      directoryUrl: DIRECTORY_URL,
+      accountKey,
+    });
+
+    await this.client.createAccount({
+      termsOfServiceAgreed: true,
+      contact: [],
+    });
+
+    return this.client;
+  }
+
+  /**
+   * Request a certificate for a single domain via HTTP-01 challenge.
+   * The challenge token is served by the HTTP server at /.well-known/acme-challenge/.
+   * `onStep` (optional) reports progress for realtime UI updates.
+   */
+  async requestHttp01(
+    domain: string,
+    email: string,
+    onStep?: (step: string) => void,
+  ): Promise<{ cert: string; key: string }> {
+    onStep?.('account');
+    const client = await this.getClient();
+    onStep?.('csr');
+    const [key, csr] = await acmeCrypto.createCsr({ commonName: domain, keySize: 2048 });
+
+    onStep?.('order');
+    const order = await client.createOrder({
+      identifiers: [{ type: 'dns', value: domain }],
+    });
+
+    onStep?.('authorization');
+    const authorizations = await client.getAuthorizations(order);
+    const authz = authorizations[0];
+    const challenge = (authz as any).challenges.find((c: any) => c.type === 'http-01');
+    const keyAuthorization = await client.getChallengeKeyAuthorization(challenge);
+
+    // HTTP-01: serve the keyAuthorization at /.well-known/acme-challenge/<token>
+    // (handled by the HTTP server — see http01Challenges map)
+    http01Challenges.set(challenge.token, keyAuthorization);
+
+    onStep?.('challenge');
+    await client.verifyChallenge(authz, challenge);
+    await client.completeChallenge(challenge);
+    await client.waitForValidStatus(challenge);
+
+    onStep?.('finalize');
+    const finalized = await client.finalizeOrder(order, csr);
+    const cert = await client.getCertificate(finalized);
+
+    http01Challenges.delete(challenge.token);
+
+    return { cert, key: key.toString('utf-8') };
+  }
+
+  /**
+   * Request a wildcard certificate via DNS-01 challenge using Cloudflare.
+   */
+  async requestDns01Wildcard(
+    domain: string,
+    email: string,
+    cloudflare: CloudflareClient,
+    zoneId: string,
+  ): Promise<{ cert: string; key: string }> {
+    const client = await this.getClient();
+    const [key, csr] = await acmeCrypto.createCsr({ commonName: domain, altNames: [domain], keySize: 2048 });
+
+    const order = await client.createOrder({
+      identifiers: [{ type: 'dns', value: `*.${domain}` }, { type: 'dns', value: domain }],
+    });
+
+    const authorizations = await client.getAuthorizations(order);
+
+    const dnsRecords: { recordId: string }[] = [];
+    for (const authz of authorizations) {
+      const challenge = (authz as any).challenges.find((c: any) => c.type === 'dns-01');
+      const keyAuthorization = await client.getChallengeKeyAuthorization(challenge);
+      // DNS-01 TXT record value = base64url(sha256(keyAuthorization))
+      const dnsValue = dns01TxtValue(keyAuthorization);
+      const recordId = await createDns01Challenge(cloudflare, zoneId, domain, dnsValue);
+      dnsRecords.push({ recordId });
+
+      await client.verifyChallenge(authz, challenge);
+      await client.completeChallenge(challenge);
+      await client.waitForValidStatus(challenge);
+    }
+
+    const finalized = await client.finalizeOrder(order, csr);
+    const cert = await client.getCertificate(finalized);
+
+    // Cleanup TXT records
+    for (const r of dnsRecords) {
+      await cleanupDns01Challenge(cloudflare, zoneId, r.recordId);
+    }
+
+    return { cert, key: key.toString('utf-8') };
+  }
+}
+
+// In-memory map of HTTP-01 challenge tokens -> key authorization
+export const http01Challenges = new Map<string, string>();
+
+function dns01TxtValue(keyAuthorization: string): string {
+  const hash = createHash('sha256').update(keyAuthorization).digest();
+  return hash.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}

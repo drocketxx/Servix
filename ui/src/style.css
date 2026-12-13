@@ -1,0 +1,72 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Theme tokens — dark (default) */
+:root {
+  --servix-bg: #0f172a;
+  --servix-navy: #0b1220;
+  --servix-card: #1e293b;
+  --servix-input: #0b1220;
+  --servix-fg: #ffffff;
+  --servix-border: #334155;
+  --servix-border-light: #475569;
+  --servix-border-strong: #64748b;
+  --servix-muted: #94a3b8;
+}
+
+/* Light theme — applied by adding `theme-light` to <html> */
+html.theme-light {
+  --servix-bg: #f1f5f9;
+  --servix-navy: #ffffff;
+  --servix-card: #ffffff;
+  --servix-input: #f8fafc;
+  --servix-fg: #0f172a;
+  --servix-border: #cbd5e1;
+  --servix-border-light: #94a3b8;
+  --servix-border-strong: #64748b;
+  --servix-muted: #64748b;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  background-color: var(--servix-bg);
+  color: var(--servix-fg);
+  font-family: 'Inter', 'Kanit', 'Noto Sans Thai', sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+/* Custom scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #334155;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #475569;
+}
+
+/* Focus ring for accessibility */
+:focus-visible {
+  outline: 2px solid #2dd4bf;
+  outline-offset: 2px;
+}
+/* Sidebar active nav item - matches the modal accent (cyan tint + left bar) */
+.nav-item-active {
+  background-color: rgba(20, 184, 166, 0.1);
+  color: #14b8a6;
+  border-left-color: #14b8a6;
+}

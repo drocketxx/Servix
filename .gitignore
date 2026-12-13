@@ -1,0 +1,46 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+ui/dist/
+server/dist/
+
+# Logs
+*.log
+logs/
+
+# Secrets & runtime state (NEVER commit)
+.env
+.env.*
+!.env.example
+servix.json
+.servix-state/
+secrets.json
+
+# TLS / ACME material
+certs/
+.acme/
+*.pem
+*.crt
+*.key
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# Temp / backup files
+*.bak
+*.tmp
+*.orig
+*.rej
+*.swp
+
+# Test / coverage output
+coverage/
+dist-test/
+test-results/
+playwright-report/

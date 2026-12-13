@@ -1,0 +1,18 @@
+[Unit]
+Description=Servix Web Server / Reverse Proxy
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/servix/server
+ExecStart=/usr/bin/node dist/index.js
+Restart=always
+RestartSec=3
+Environment=NODE_ENV=production
+Environment=SERVIX_PORT=80
+EnvironmentFile=/opt/servix/server/.env
+User=servix
+Group=servix
+
+[Install]
+WantedBy=multi-user.target
