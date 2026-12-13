@@ -8,7 +8,7 @@ import type { ServixConfig } from '../config/types.ts';
  *
  * The page is PUBLIC (any attacker-controlled Host header reaches it), so it
  * must never print the dashboard path, config paths, versions, or any
- * configured domain names — only the number of configured domains.
+ * configured domain names, and no counts or paths.
  */
 
 function escapeHtml(value: string): string {
@@ -29,9 +29,7 @@ function cleanHost(req: IncomingMessage): string {
 
 export function sendWelcomePage(req: IncomingMessage, res: ServerResponse, config: ServixConfig): void {
   const host = cleanHost(req);
-  const domains = (config.servers ?? []).length;
   const hostLabel = escapeHtml(host || 'this host');
-  const domainWord = domains === 1 ? 'domain' : 'domains';
 
   const html = `<!doctype html>
 <html lang="en">
@@ -124,7 +122,6 @@ export function sendWelcomePage(req: IncomingMessage, res: ServerResponse, confi
     word-break: break-all;
   }
   .status .host { color: var(--accent); }
-  .status .count { display: block; margin-top: 4px; font-size: 12.5px; }
   h2 { margin: 26px 0 10px; font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
   ol.steps { margin: 0; padding: 0 0 0 20px; color: var(--text); opacity: .92; font-size: 14px; }
   ol.steps li { padding: 3px 0; }
@@ -179,7 +176,6 @@ export function sendWelcomePage(req: IncomingMessage, res: ServerResponse, confi
 
     <p class="status" role="status">
       No site is configured for <code class="host">${hostLabel}</code>.
-      <span class="count">${domains} ${domainWord} currently configured on this server.</span>
     </p>
 
     <section aria-labelledby="next">
