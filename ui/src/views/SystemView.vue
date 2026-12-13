@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { Icon } from '@iconify/vue'
 import { getSystemInfo, getToken, type SystemInfo } from '../api'
 import Sidebar from '../components/Sidebar.vue'
+import DockerMissingBanner from '../components/DockerMissingBanner.vue'
 
 const router = useRouter()
 
@@ -162,6 +163,7 @@ const docker = computed(() => info.value?.docker)
 
       <div class="flex-1 overflow-y-auto">
         <main class="mx-auto w-full max-w-[1600px] space-y-4 p-4 sm:p-6">
+          <DockerMissingBanner />
           <p v-if="error" role="alert" class="flex items-start gap-1.5 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-300">
             <Icon icon="mdi:alert-circle-outline" class="mt-0.5 h-4 w-4 shrink-0" />
             <span class="min-w-0 break-all">{{ error }}</span>
