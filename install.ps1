@@ -6,12 +6,10 @@
 #   $env:SERVIX_VERSION = 'v0.1.0'      # install a specific tag (default: main)
 #   $env:SERVIX_DIR     = 'C:\servix'   # install directory
 #
-#Requires -Version 5.1
-[CmdletBinding()]
-param(
-  [string]$Version = $(if ($env:SERVIX_VERSION) { $env:SERVIX_VERSION } else { 'main' }),
-  [string]$InstallDir = $(if ($env:SERVIX_DIR) { $env:SERVIX_DIR } else { Join-Path $env:LOCALAPPDATA 'Servix' })
-)
+# NOTE: no param() block - this script is meant to be piped into iex, where a
+# param block cannot be parsed. Configure it with environment variables instead.
+$Version = if ($env:SERVIX_VERSION) { $env:SERVIX_VERSION } else { 'main' }
+$InstallDir = if ($env:SERVIX_DIR) { $env:SERVIX_DIR } else { Join-Path $env:LOCALAPPDATA 'Servix' }
 
 $ErrorActionPreference = 'Stop'
 # Native tools (npm/node) write warnings to stderr; that must not abort the install.
@@ -73,12 +71,15 @@ try {
   Push-Location $InstallDir
   try {
     Write-Info 'Installing dependencies (this can take a minute)...'
-    $null = & cmd /c 'npm ci --no-audit --no-fund 2>nul'
-    if ($LASTEXITCODE -ne 0) { $null = & cmd /c 'npm install --no-audit --no-fund' }
+    $null = & cmd.exe /d /s /c 'npm ci --no-audit --no-fund 2>nul' 2>$null
+    if ($LASTEXITCODE -ne 0) { $null = & cmd.exe /d /s /c 'npm install --no-audit --no-fund' 2>$null }
 
     Write-Info 'Building server + dashboard...'
-    $null = & cmd /c 'npm run build'
-    if ($LASTEXITCODE -ne 0) { Stop-WithError 'Build failed - run "npm run build" in the install folder to see the error' }
+    $buildOutput = & cmd.exe /d /s /c 'npm run build 2>&1'
+    if ($LASTEXITCODE -ne 0) {
+      $buildOutput | Select-Object -Last 20 | ForEach-Object { Write-Host $_ }
+      Stop-WithError 'Build failed (see the output above)'
+    }
   } finally {
     Pop-Location
   }
