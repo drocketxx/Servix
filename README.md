@@ -135,6 +135,8 @@ servix stop                  # stop it gracefully (10s, then force)
 servix restart
 servix status                # running state, config path, domain/app counts
 servix logs                  # last ~64 KB of the server log
+servix update                # update to the latest release, then restart
+servix update --check        # only report whether an update is available
 
 servix ls                    # domains + deployed apps with their state
 servix repass                # change the admin password (input is hidden)

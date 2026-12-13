@@ -36,6 +36,7 @@ const green = (s: string) => c('32', s);
 const yellow = (s: string) => c('33', s);
 const cyan = (s: string) => c('36', s);
 
+const info = (s: string) => console.log(`${cyan('==>')} ${s}`);
 const ok = (s: string) => console.log(`${green('[ok]')} ${s}`);
 const warn = (s: string) => console.log(`${yellow('[!]')} ${s}`);
 const fail = (s: string): never => {
@@ -373,6 +374,115 @@ function cmdDomain(args: string[]): void {
   fail(`unknown "domain" subcommand: ${sub} (use list|add|rm)`);
 }
 
+// --- update ------------------------------------------------------------------
+const REPO = 'drocketxx/Servix';
+const INSTALL_ROOT = resolve(dirname(CONFIG_PATH));
+
+/** Compare `v1.2.3` style tags; returns >0 when a is newer than b. */
+function compareVersions(a: string, b: string): number {
+  const parse = (v: string) => v.replace(/^v/i, '').split(/[.-]/).slice(0, 3).map((n) => Number(n) || 0);
+  const [a1, a2, a3] = parse(a);
+  const [b1, b2, b3] = parse(b);
+  return a1 - b1 || a2 - b2 || a3 - b3;
+}
+
+async function fetchLatestRelease(): Promise<{ tag: string; url: string }> {
+  const res = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
+    headers: { accept: 'application/vnd.github+json', 'user-agent': 'servix-cli' },
+  });
+  if (res.status === 404) {
+    // No releases yet — fall back to the main branch.
+    return { tag: 'main', url: `https://github.com/${REPO}/archive/refs/heads/main.zip` };
+  }
+  if (!res.ok) fail(`could not check for updates (HTTP ${res.status})`);
+  const body = (await res.json()) as { tag_name?: string };
+  const tag = body.tag_name ?? 'main';
+  return { tag, url: `https://github.com/${REPO}/archive/refs/tags/${tag}.zip` };
+}
+
+async function cmdUpdate(args: string[]): Promise<void> {
+  const checkOnly = args.includes('--check');
+  const force = args.includes('--force');
+  const { tag, url } = await fetchLatestRelease();
+  const current = `v${PKG_VERSION}`;
+
+  if (tag !== 'main' && compareVersions(tag, current) <= 0 && !force) {
+    ok(`Servix is up to date (${current})`);
+    return;
+  }
+  console.log(`  current: ${current}`);
+  console.log(`  latest:  ${tag}`);
+  if (checkOnly) {
+    warn(`update available — run "servix update" to install`);
+    return;
+  }
+
+  info(`Downloading Servix ${tag}...`);
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { execFileSync } = await import('node:child_process');
+  const temp = mkdtempSync(join(tmpdir(), 'servix-update-'));
+  try {
+    const zip = join(temp, 'servix.zip');
+    const res = await fetch(url);
+    if (!res.ok) fail(`download failed (HTTP ${res.status})`);
+    writeFileSync(zip, Buffer.from(await res.arrayBuffer()));
+
+    // Extract: PowerShell on Windows, unzip elsewhere.
+    if (process.platform === 'win32') {
+      execFileSync('powershell', ['-NoProfile', '-Command', `Expand-Archive -LiteralPath '${zip}' -DestinationPath '${temp}' -Force`], { stdio: 'inherit' });
+    } else {
+      execFileSync('unzip', ['-q', zip, '-d', temp], { stdio: 'inherit' });
+    }
+    const { readdirSync } = await import('node:fs');
+    const srcDir = readdirSync(temp, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && e.name.startsWith('Servix-'))
+      .map((e) => join(temp, e.name))[0];
+    if (!srcDir) fail('unexpected archive layout');
+
+    // Keep user data; replace only the code.
+    const { cpSync } = await import('node:fs');
+    const keep = new Set(['servix.json', '.servix-state', 'certs', '.acme', 'logs', 'node_modules', 'server', 'ui']);
+    for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
+      if (keep.has(entry.name)) continue;
+      const target = join(INSTALL_ROOT, entry.name);
+      rmSync(target, { recursive: true, force: true });
+      cpSync(join(srcDir, entry.name), target, { recursive: true, force: true });
+    }
+    // server/ and ui/ contain both source and build output: copy code, keep dist.
+    for (const sub of ['server', 'ui']) {
+      const from = join(srcDir, sub);
+      const to = join(INSTALL_ROOT, sub);
+      for (const entry of readdirSync(from, { withFileTypes: true })) {
+        if (entry.name === 'dist' || entry.name === 'node_modules') continue;
+        cpSync(join(from, entry.name), join(to, entry.name), { recursive: true, force: true });
+      }
+    }
+
+    // npm is a .cmd shim on Windows, which spawnSync cannot execute directly,
+    // so invoke it through cmd.exe there (one fixed command line, no shell).
+    const runNpm = (args: string[]) =>
+      process.platform === 'win32'
+        ? execFileSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `npm ${args.join(' ')}`], {
+            cwd: INSTALL_ROOT,
+            stdio: 'inherit',
+          })
+        : execFileSync('npm', args, { cwd: INSTALL_ROOT, stdio: 'inherit' });
+    info('Installing dependencies...');
+    runNpm(['ci', '--no-audit', '--no-fund']);
+    info('Building...');
+    runNpm(['run', 'build']);
+    ok(`Servix updated to ${tag}`);
+
+    if (runningPid()) {
+      info('Restarting the server...');
+      cmdRestart();
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+}
+
 function cmdCheck(): void {
   // Strip a UTF-8 BOM (Windows editors add one) before parsing.
   const raw = readFileSync(CONFIG_PATH, 'utf8').replace(/^\uFEFF/, '');
@@ -394,6 +504,7 @@ ${bold('Service')}
   restart               Restart the server
   status                Show running state, config path and counts
   logs                  Print the last ~64 KB of the server log
+  update [--check]      Update to the latest release (keeps config + state)
 
 ${bold('Manage')}
   ls                    List domains and deployed apps with their state
@@ -422,6 +533,8 @@ async function main(): Promise<void> {
       return cmdStop();
     case 'restart':
       return cmdRestart();
+    case 'update':
+      return cmdUpdate(rest);
     case 'status':
       return cmdStatus();
     case 'logs':
