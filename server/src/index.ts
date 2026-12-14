@@ -1,4 +1,4 @@
-import { loadConfig } from './config/load.ts';
+import { loadConfig, resolveConfigPath } from './config/load.ts';
 import { createServixServer } from './core/server.ts';
 import { createWizardApp, type WizardState } from './wizard/api.ts';
 import { RequestLogStore } from './dashboard/store.ts';
@@ -17,7 +17,7 @@ import { isLoopback, normalizeIp, setTrustedProxies } from './security/trusted-p
 import { WebhookHandler } from './webhook/handler.ts';
 import type { ServixConfig } from './config/types.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { resolve, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { networkInterfaces } from 'node:os';
 
 const PORT = Number(process.env.SERVIX_PORT ?? 80);
@@ -70,7 +70,12 @@ function main() {
   const { config } = loadConfig();
   initSecrets(loadRuntimeSecrets());
   setTrustedProxies(config.trusted_proxies);
-  const logStore = new RequestLogStore(config.dashboard?.retention_hours ?? 24);
+
+  // Runtime state (request log, deploy state, pid) lives next to the config so
+  // it survives restarts and `servix update`.
+  const resolveStateDir = () => join(dirname(resolveConfigPath()), '.servix-state');
+
+  const logStore = new RequestLogStore(config.dashboard?.retention_hours ?? 24, resolveStateDir());
   const logger = new Logger('logs');
   const certStore = new CertificateStore('certs');
   const acme = new AcmeManager(certStore);
@@ -89,13 +94,7 @@ function main() {
     },
     getDomainServers: () => currentConfig.servers,
     getApplications: () => currentConfig.applications ?? [],
-    getStateDir: () => {
-      // Keep runtime state next to the config file so it survives restarts.
-      const cfgPath = process.env.SERVIX_CONFIG
-        ? resolve(process.env.SERVIX_CONFIG)
-        : resolve(process.cwd(), 'servix.json');
-      return join(dirname(cfgPath), '.servix-state');
-    },
+    getStateDir: () => resolveStateDir(),
     updateDomainUpstream: async (domain, upstreams) => {
       const server = currentConfig.servers.find(
         (s) => String(s.server_name ?? '').trim().toLowerCase() === domain.trim().toLowerCase(),

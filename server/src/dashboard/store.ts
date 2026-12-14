@@ -1,3 +1,6 @@
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+
 export interface RequestLogEntry {
   timestamp: number;
   method: string;
@@ -9,27 +12,93 @@ export interface RequestLogEntry {
   duration: number;
 }
 
+const LOG_FILE = 'requests.jsonl';
+
+/**
+ * In-memory request log with on-disk persistence.
+ *
+ * Entries are appended to a JSONL file so the dashboard's request history
+ * survives restarts (and `servix update`, which restarts the process). The
+ * file is pruned to the retention window on load and on each append, so it
+ * never grows unbounded.
+ */
 export class RequestLogStore {
   private entries: RequestLogEntry[] = [];
   private retentionMs: number;
+  private filePath: string | null;
 
-  constructor(retentionHours: number = 24) {
+  constructor(retentionHours: number = 24, stateDir?: string) {
     this.retentionMs = retentionHours * 60 * 60 * 1000;
+    this.filePath = stateDir ? join(stateDir, LOG_FILE) : null;
+    this.load();
+  }
+
+  private load(): void {
+    if (!this.filePath || !existsSync(this.filePath)) return;
+    try {
+      const raw = readFileSync(this.filePath, 'utf8');
+      const cutoff = Date.now() - this.retentionMs;
+      const entries: RequestLogEntry[] = [];
+      for (const line of raw.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const e = JSON.parse(trimmed) as RequestLogEntry;
+          if (typeof e.timestamp === 'number' && e.timestamp >= cutoff) {
+            entries.push(e);
+          }
+        } catch {
+          /* skip a corrupt line */
+        }
+      }
+      this.entries = entries;
+    } catch {
+      /* best-effort: start empty on read failure */
+    }
+  }
+
+  private persist(entry: RequestLogEntry): void {
+    if (!this.filePath) return;
+    try {
+      if (!existsSync(dirname(this.filePath))) {
+        mkdirSync(dirname(this.filePath), { recursive: true });
+      }
+      appendFileSync(this.filePath, JSON.stringify(entry) + '\n', 'utf8');
+    } catch {
+      /* best-effort: never let logging break request handling */
+    }
   }
 
   setRetention(hours: number): void {
     this.retentionMs = hours * 60 * 60 * 1000;
     this.prune();
+    this.rewrite();
   }
 
   add(entry: RequestLogEntry): void {
     this.entries.push(entry);
     this.prune();
+    this.persist(entry);
   }
 
   private prune(): void {
     const cutoff = Date.now() - this.retentionMs;
     this.entries = this.entries.filter((e) => e.timestamp >= cutoff);
+  }
+
+  /** Rewrite the log file so pruned entries are actually dropped from disk. */
+  private rewrite(): void {
+    if (!this.filePath) return;
+    try {
+      if (!existsSync(dirname(this.filePath))) {
+        mkdirSync(dirname(this.filePath), { recursive: true });
+      }
+      const tmp = this.filePath + '.tmp';
+      writeFileSync(tmp, this.entries.map((e) => JSON.stringify(e)).join('\n') + (this.entries.length ? '\n' : ''), 'utf8');
+      renameSync(tmp, this.filePath);
+    } catch {
+      /* best-effort */
+    }
   }
 
   list(filter?: { path?: string; host?: string; status?: number; ip?: string; from?: number; to?: number }): RequestLogEntry[] {
@@ -45,5 +114,6 @@ export class RequestLogStore {
 
   clear(): void {
     this.entries = [];
+    this.rewrite();
   }
 }
