@@ -162,8 +162,13 @@ function main() {
       return true;
     }
 
-    // UI assets (served at root when the SPA is loaded under a base path)
-    if (pathOnly.startsWith('/assets/') || /^\/[a-z0-9_-]+\.(png|ico|svg)$/i.test(pathOnly)) {
+    // UI assets (css/js/images) are only served from the Servix UI dist when the
+    // request targets the dashboard itself (admin host). A customer domain proxied
+    // by Servix must have its own /assets/* requests forwarded to its backend
+    // instead of being swallowed by the Servix SPA, so anything that is not an
+    // admin request falls through to the normal proxy routing.
+    const isUiAsset = pathOnly.startsWith('/assets/') || /^\/[a-z0-9_-]+\.(png|ico|svg)$/i.test(pathOnly);
+    if (isUiAsset && isAdminHost(req, currentConfig)) {
       return serveUi(req, res, wizardPath);
     }
 
