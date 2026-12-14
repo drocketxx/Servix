@@ -354,10 +354,11 @@ export function createServixServer(context: ServerContext) {
     const serverMatch = findMatchingServer(config.servers, host);
 
     if (!serverMatch) {
-      // Like nginx's default page: a friendly welcome instead of a bare 404,
-      // so the operator can see Servix is up and reach the dashboard.
+      // Like nginx's default page: a friendly welcome (HTTP 404) so the operator
+      // can see Servix is up, without making an unconfigured hostname look like a
+      // real resource to crawlers or clients.
       sendWelcomePage(req, res, config);
-      context.onRequest?.({ timestamp: Date.now(), method: req.method ?? '', path: req.url ?? '/', status: 200, host, ip: clientIp, duration: Date.now() - start });
+      context.onRequest?.({ timestamp: Date.now(), method: req.method ?? '', path: req.url ?? '/', status: 404, host, ip: clientIp, duration: Date.now() - start });
       return;
     }
 

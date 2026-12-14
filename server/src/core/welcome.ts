@@ -4,7 +4,8 @@ import type { ServixConfig } from '../config/types.ts';
 /**
  * Default page for a hostname that has no server block — like nginx's
  * "Welcome to nginx!" page. It tells the operator that Servix is running and
- * links to the docs, instead of a bare 404.
+ * links to the docs. It is returned with HTTP 404 so an unconfigured hostname
+ * is not mistaken for a real resource by crawlers or clients.
  *
  * The page is PUBLIC (any attacker-controlled Host header reaches it), so it
  * must never print the dashboard path, config paths, versions, or any
@@ -195,7 +196,7 @@ export function sendWelcomePage(req: IncomingMessage, res: ServerResponse, confi
 </body>
 </html>`;
 
-  res.writeHead(200, {
+  res.writeHead(404, {
     'content-type': 'text/html; charset=utf-8',
     'content-length': Buffer.byteLength(html),
     'cache-control': 'no-store',
