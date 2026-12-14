@@ -162,6 +162,13 @@ function main() {
       return true;
     }
 
+    // Wizard path → serve UI (SPA). The dashboard is reachable on any host via
+    // its base path (e.g. /c0nfig), so this takes priority over domain routing.
+    const isWizardPath = pathOnly === wizardPath || pathOnly.startsWith(wizardPath + '/');
+    if (isWizardPath) {
+      return serveUi(req, res, wizardPath);
+    }
+
     // UI assets (css/js/images) are only served from the Servix UI dist when the
     // request targets the dashboard itself (admin host). A customer domain proxied
     // by Servix must have its own /assets/* requests forwarded to its backend
@@ -169,11 +176,6 @@ function main() {
     // admin request falls through to the normal proxy routing.
     const isUiAsset = pathOnly.startsWith('/assets/') || /^\/[a-z0-9_-]+\.(png|ico|svg)$/i.test(pathOnly);
     if (isUiAsset && isAdminHost(req, currentConfig)) {
-      return serveUi(req, res, wizardPath);
-    }
-
-    // Wizard path → serve UI (SPA)
-    if (pathOnly === wizardPath || pathOnly.startsWith(wizardPath + '/')) {
       return serveUi(req, res, wizardPath);
     }
 
