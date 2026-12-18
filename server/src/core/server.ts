@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync, readFile, stat } from 'node:fs';
+import { promisify } from 'node:util';
 import { join, extname } from 'node:path';
 import type { ServixConfig, ServerConfig, LocationConfig } from '../config/types.ts';
 import { safeJoin } from '../security/pathguard.ts';
@@ -269,6 +270,30 @@ function findLocation(server: ServerConfig, path: string): LocationConfig | unde
   return locations.find((l) => l.path === '/');
 }
 
+const readFileAsync = promisify(readFile);
+const statAsync = promisify(stat);
+
+// Cache of recently-read static file contents keyed by path + mtime + size, so
+// a burst of requests for the same asset reads the file from disk once instead
+// of on every request. Bounded to avoid unbounded memory growth.
+const MAX_FILE_CACHE_ENTRIES = 512;
+const fileCache = new Map<string, { mtimeMs: number; size: number; data: Buffer }>();
+
+async function readFileCached(path: string): Promise<Buffer> {
+  const st = await statAsync(path);
+  const key = `${path}::${st.mtimeMs}::${st.size}`;
+  const hit = fileCache.get(key);
+  if (hit) return hit.data;
+
+  const data = await readFileAsync(path);
+  if (fileCache.size >= MAX_FILE_CACHE_ENTRIES) {
+    const oldest = fileCache.keys().next().value;
+    if (oldest !== undefined) fileCache.delete(oldest);
+  }
+  fileCache.set(key, { mtimeMs: st.mtimeMs, size: st.size, data });
+  return data;
+}
+
 async function serveStatic(
   req: IncomingMessage,
   res: ServerResponse,
@@ -316,9 +341,11 @@ async function serveStatic(
   const contentType = getMimeType(target);
   res.setHeader('content-type', contentType);
 
-  // Apply compression for compressible content (gzip/brotli)
-  const raw = readFileSync(target);
-  const compressed = compressResponse(req, res, raw);
+  // Read + compress asynchronously so a static-asset burst (e.g. a page loading
+  // several scripts) never blocks the event loop. The previous sync
+  // readFileSync + *CompressSync stalled every concurrent request.
+  const raw = await readFileCached(target);
+  const compressed = await compressResponse(req, res, raw);
   res.setHeader('content-length', compressed.length);
   res.writeHead(200);
   res.end(compressed);

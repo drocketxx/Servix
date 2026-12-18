@@ -1,7 +1,11 @@
-import { gzipSync, brotliCompressSync } from 'node:zlib';
+import { gzip, brotliCompress, gzipSync, brotliCompressSync } from 'node:zlib';
+import { promisify } from 'node:util';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 const COMPRESSIBLE = /^(text\/|application\/(json|javascript|xml)|image\/svg\+xml)/;
+
+const gzipAsync = promisify(gzip);
+const brotliAsync = promisify(brotliCompress);
 
 /**
  * Small LRU cache of compressed payloads. Static assets are served repeatedly,
@@ -38,33 +42,40 @@ function setCached(key: string, algo: 'gzip' | 'br', data: Buffer): void {
   compressionCache.set(key, entry);
 }
 
+/** Decide which encoding (if any) the client accepts. */
+function chooseEncoding(acceptEncoding: string): 'br' | 'gzip' | null {
+  if (acceptEncoding.includes('br')) return 'br';
+  if (acceptEncoding.includes('gzip')) return 'gzip';
+  return null;
+}
+
 /**
  * Apply gzip or brotli compression to a response based on Accept-Encoding.
+ * Async: compression runs on the libuv thread pool so it never blocks the
+ * event loop (the previous sync `*CompressSync` calls stalled every concurrent
+ * request during static-asset bursts).
  */
-export function compressResponse(req: IncomingMessage, res: ServerResponse, body: Buffer): Buffer {
+export async function compressResponse(req: IncomingMessage, res: ServerResponse, body: Buffer): Promise<Buffer> {
   const acceptEncoding = req.headers['accept-encoding'] ?? '';
   const contentType = String(res.getHeader('content-type') ?? '');
 
   if (!COMPRESSIBLE.test(contentType)) return body;
   if (body.length < 1024) return body; // skip small bodies
 
-  const key = cacheKey(body.length, body);
+  const algo = chooseEncoding(acceptEncoding);
+  if (!algo) return body;
 
-  if (acceptEncoding.includes('br')) {
-    res.setHeader('content-encoding', 'br');
-    const cached = getCached(key, 'br');
-    if (cached) return cached;
-    const compressed = brotliCompressSync(body);
-    setCached(key, 'br', compressed);
-    return compressed;
-  }
-  if (acceptEncoding.includes('gzip')) {
-    res.setHeader('content-encoding', 'gzip');
-    const cached = getCached(key, 'gzip');
-    if (cached) return cached;
-    const compressed = gzipSync(body);
-    setCached(key, 'gzip', compressed);
-    return compressed;
-  }
-  return body;
+  res.setHeader('content-encoding', algo);
+  const key = cacheKey(body.length, body);
+  const cached = getCached(key, algo);
+  if (cached) return cached;
+
+  const compressed = await (algo === 'br' ? brotliAsync(body) : gzipAsync(body));
+  setCached(key, algo, compressed);
+  return compressed;
 }
+
+// Keep the sync variants exported for any callers that still need them (e.g.
+// small inline bodies), but the hot path uses the async `compressResponse`.
+export { gzipSync, brotliCompressSync };
+
