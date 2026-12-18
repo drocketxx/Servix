@@ -91,6 +91,12 @@ export class AcmeManager {
     // HTTP-01: serve the keyAuthorization at /.well-known/acme-challenge/<token>
     // (handled by the HTTP server — see http01Challenges map)
     http01Challenges.set(challenge.token, keyAuthorization);
+    // In cluster mode the token lives in the primary's map, but Let's Encrypt's
+    // challenge request can hit ANY worker (shared socket). Broadcast it so
+    // every worker can serve the challenge.
+    if (process.send) {
+      process.send({ type: 'servix:http01', action: 'set', token: challenge.token, value: keyAuthorization });
+    }
 
     onStep?.('challenge');
     await client.verifyChallenge(authz, challenge);
@@ -102,6 +108,9 @@ export class AcmeManager {
     const cert = await client.getCertificate(finalized);
 
     http01Challenges.delete(challenge.token);
+    if (process.send) {
+      process.send({ type: 'servix:http01', action: 'delete', token: challenge.token });
+    }
 
     return { cert, key: key.toString('utf-8') };
   }

@@ -4,7 +4,7 @@ import { createWizardApp, type WizardState } from './wizard/api.ts';
 import { RequestLogStore } from './dashboard/store.ts';
 import { Logger } from './logging/access.ts';
 import { CertificateStore } from './ssl/store.ts';
-import { AcmeManager } from './ssl/acme.ts';
+import { AcmeManager, http01Challenges } from './ssl/acme.ts';
 import { RenewScheduler } from './ssl/renew.ts';
 import { CertIssuer } from './ssl/issuer.ts';
 import { DeployManager } from './deploy/manager.ts';
@@ -100,12 +100,18 @@ function main() {
   const certStore = new CertificateStore('certs');
   const acme = new AcmeManager(certStore);
 
-  // Cluster IPC: route log entries (worker -> primary) and broadcast events
-  // (primary <-> workers) so the dashboard stays consistent across processes.
+  // Cluster IPC: route log entries (worker -> primary), broadcast events
+  // (primary <-> workers), and HTTP-01 challenge tokens (primary -> workers)
+  // so the dashboard and ACME issuance stay consistent across processes.
   if (cluster.isWorker) {
     process.on('message', (msg: any) => {
       if (msg?.type === 'servix:broadcast') {
         handleClusterMessage(msg);
+      } else if (msg?.type === 'servix:http01') {
+        // A challenge token from the primary — serve it locally so Let's
+        // Encrypt's request (which may hit any worker) finds it.
+        if (msg.action === 'set') http01Challenges.set(msg.token, msg.value);
+        else if (msg.action === 'delete') http01Challenges.delete(msg.token);
       }
     });
   } else {
@@ -119,6 +125,12 @@ function main() {
         // worker will emit it locally via handleClusterMessage).
         for (const id in cluster.workers) {
           cluster.workers[id]?.send({ type: 'servix:broadcast', event: msg.event });
+        }
+      } else if (msg.type === 'servix:http01') {
+        // Fan the challenge token out to every worker so the HTTP-01 request
+        // is served no matter which worker receives it.
+        for (const id in cluster.workers) {
+          cluster.workers[id]?.send({ type: 'servix:http01', action: msg.action, token: msg.token, value: msg.value });
         }
       }
     });

@@ -455,7 +455,11 @@ export function createServixServer(context: ServerContext) {
     }
 
     // HTTP -> HTTPS redirect
-    if (serverConfig.ssl && !(req.socket as any).encrypted) {
+    // Never redirect the ACME challenge path: Let's Encrypt's HTTP-01 validation
+    // must receive the token over plain HTTP. Redirecting it (because `ssl` is
+    // on) broke issuance for new domains — the challenge got a 301 to HTTPS,
+    // which had no cert yet.
+    if (serverConfig.ssl && !(req.socket as any).encrypted && !urlPath.startsWith('/.well-known/acme-challenge/')) {
       redirectToHttps(req, res);
       context.onRequest?.({ timestamp: Date.now(), method: req.method ?? '', path: req.url ?? '/', status: 301, host, ip: clientIp, duration: Date.now() - start });
       return;
