@@ -417,7 +417,6 @@ export function createServixServer(context: ServerContext) {
         limiter = new RateLimiter(serverConfig.rate_limit.requests_per_minute);
         rateLimiters.set(limiterKey, limiter);
       }
-      const clientIp = resolveClientIp(req);
       if (!limiter.allow(clientIp)) {
         const e = ERRORS.tooManyRequests();
         sendErrorPage(res, e.status, e.title, e.message);

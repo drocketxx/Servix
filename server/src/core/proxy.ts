@@ -33,6 +33,24 @@ function hasAmbiguousFraming(req: IncomingMessage): boolean {
   return Boolean(te) && Boolean(cl);
 }
 
+// `proxy_pass` targets are mostly static strings (e.g. http://127.0.0.1:3000),
+// so re-parsing `new URL(target)` on every request is pure waste. Cache parsed
+// URLs keyed by the target string. A Map is safe here because the set of
+// distinct upstream URLs is small and bounded by the config.
+const urlCache = new Map<string, URL>();
+
+function parseTargetUrl(target: string): URL {
+  let parsed = urlCache.get(target);
+  if (!parsed) {
+    parsed = new URL(target);
+    // Bound the cache so a misbehaving config (many unique targets) cannot
+    // grow it without limit.
+    if (urlCache.size >= 1024) urlCache.clear();
+    urlCache.set(target, parsed);
+  }
+  return parsed;
+}
+
 /**
  * Proxy an HTTP request to an upstream target.
  */
@@ -44,7 +62,7 @@ export function proxyRequest(
 ): Promise<ProxyResult> {
   return new Promise((resolve) => {
     const start = Date.now();
-    const targetUrl = new URL(target);
+    const targetUrl = parseTargetUrl(target);
     const path = req.url ?? '/';
     const isHttps = targetUrl.protocol === 'https:';
     const reqFn = isHttps ? httpsRequest : httpRequest;
@@ -157,7 +175,7 @@ export function proxyUpgrade(
   target: string,
   location: LocationConfig,
 ): void {
-  const targetUrl = new URL(target);
+  const targetUrl = parseTargetUrl(target);
   const isHttps = targetUrl.protocol === 'https:';
   const reqFn = isHttps ? httpsRequest : httpRequest;
 

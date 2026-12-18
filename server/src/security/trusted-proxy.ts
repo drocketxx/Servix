@@ -120,8 +120,23 @@ function isTrustedPeer(ip: string): boolean {
  * Forwarding headers are only honoured when the direct peer is a trusted proxy
  * (loopback, Cloudflare edge, or a configured `trusted_proxies` range) —
  * otherwise any client could spoof its address and bypass rate limiting.
+ *
+ * The result is memoized per request (WeakMap keyed by the request object), so
+ * the multiple call sites in the hot path (routing, rate limiting, header
+ * building) share a single CIDR-range resolution instead of re-checking ~22
+ * Cloudflare ranges each time.
  */
+const clientIpCache = new WeakMap<IncomingMessage, string>();
+
 export function resolveClientIp(req: IncomingMessage): string {
+  const cached = clientIpCache.get(req);
+  if (cached !== undefined) return cached;
+  const result = resolveClientIpUncached(req);
+  clientIpCache.set(req, result);
+  return result;
+}
+
+function resolveClientIpUncached(req: IncomingMessage): string {
   const peer = normalizeIp(req.socket.remoteAddress ?? 'unknown');
   if (peer === 'unknown' || !isTrustedPeer(peer)) return peer;
 
