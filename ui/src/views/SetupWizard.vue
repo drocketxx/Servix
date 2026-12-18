@@ -1268,6 +1268,7 @@ interface DomainTreeNode {
 }
 
 const domainSearch = ref('')
+const domainViewMode = ref<'table' | 'cards'>('table')
 
 const domainTree = computed<DomainTreeNode[]>(() => {
   const groups = new Map<string, DomainTreeNode>()
@@ -1351,6 +1352,29 @@ const domainTree = computed<DomainTreeNode[]>(() => {
 function groupSubdomainCount(group: DomainTreeNode): number {
   return group.children.length + group.wildcards.length
 }
+
+// Flat list of every server (root + subdomain + wildcard) for the table view.
+interface DomainRow {
+  server: any
+  index: number
+  kind: 'root' | 'subdomain' | 'wildcard'
+  label: string
+}
+const domainRows = computed<DomainRow[]>(() => {
+  const rows: DomainRow[] = []
+  for (const group of domainTree.value) {
+    if (group.rootServer) {
+      rows.push({ server: group.rootServer.server, index: group.rootServer.index, kind: 'root', label: group.rootServer.server.server_name || 'Unnamed domain' })
+    }
+    for (const child of group.children) {
+      rows.push({ server: child.server, index: child.index, kind: 'subdomain', label: child.server.server_name || child.label })
+    }
+    for (const wild of group.wildcards) {
+      rows.push({ server: wild.server, index: wild.index, kind: 'wildcard', label: wild.server.server_name || 'Wildcard' })
+    }
+  }
+  return rows
+})
 
 // Groups with many entries can be collapsed to keep the list scannable
 const collapsedGroups = reactive<Record<string, boolean>>({})
@@ -2815,6 +2839,24 @@ watch(activeTab, (tab) => {
                 <Icon icon="mdi:plus" class="h-4 w-4" />
                 Add Domain
               </button>
+              <div class="flex items-center overflow-hidden rounded-lg border border-border">
+                <button
+                  @click="domainViewMode = 'table'"
+                  class="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium transition"
+                  :class="domainViewMode === 'table' ? 'bg-cyan/15 text-cyan' : 'text-muted hover:text-white'"
+                  title="Table view"
+                >
+                  <Icon icon="mdi:table" class="h-4 w-4" />
+                </button>
+                <button
+                  @click="domainViewMode = 'cards'"
+                  class="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium transition"
+                  :class="domainViewMode === 'cards' ? 'bg-cyan/15 text-cyan' : 'text-muted hover:text-white'"
+                  title="Card view"
+                >
+                  <Icon icon="mdi:view-list" class="h-4 w-4" />
+                </button>
+              </div>
             </div>
           </div>
 
@@ -2840,7 +2882,71 @@ watch(activeTab, (tab) => {
             </button>
           </div>
 
-          <!-- Domain tree: root -> subdomains / wildcards -->
+          <!-- Table view -->
+          <div v-if="domainViewMode === 'table' && config.servers && config.servers.length > 0 && domainRows.length > 0" class="overflow-hidden rounded-xl border border-border/60 bg-card">
+            <div class="overflow-x-auto">
+              <table class="w-full text-left text-sm">
+                <thead class="border-b border-border/60 bg-bg/40 text-xs uppercase tracking-wide text-muted">
+                  <tr>
+                    <th class="px-4 py-3 font-medium">Domain</th>
+                    <th class="px-4 py-3 font-medium">Type</th>
+                    <th class="px-4 py-3 font-medium">Port</th>
+                    <th class="px-4 py-3 font-medium">SSL</th>
+                    <th class="px-4 py-3 font-medium">Target</th>
+                    <th class="px-4 py-3 text-right font-medium">Actions</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-border/40">
+                  <tr v-for="row in domainRows" :key="row.index" class="transition hover:bg-white/[0.03]">
+                    <td class="max-w-[260px] px-4 py-3">
+                      <a
+                        :href="domainUrl(row.server.server_name)"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="inline-flex items-center gap-1.5 break-all font-medium text-white transition hover:text-cyan hover:underline"
+                        :title="`Open ${row.server.server_name} in a new tab`"
+                      >
+                        <span class="truncate">{{ row.server.server_name || 'Unnamed domain' }}</span>
+                        <Icon icon="mdi:open-in-new" class="h-3.5 w-3.5 shrink-0 text-muted" />
+                      </a>
+                    </td>
+                    <td class="px-4 py-3">
+                      <span
+                        class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
+                        :class="row.kind === 'root' ? 'bg-cyan-500/10 text-cyan' : row.kind === 'wildcard' ? 'bg-violet-500/10 text-violet-400' : 'bg-white/5 text-muted'"
+                      >
+                        <Icon :icon="row.kind === 'root' ? 'mdi:earth' : row.kind === 'wildcard' ? 'mdi:asterisk' : 'mdi:subdirectory-arrow-right'" class="h-3 w-3" />
+                        {{ row.kind === 'root' ? 'Root' : row.kind === 'wildcard' ? 'Wildcard' : 'Subdomain' }}
+                      </span>
+                    </td>
+                    <td class="px-4 py-3 tabular-nums text-muted">{{ row.server.listen }}</td>
+                    <td class="px-4 py-3">
+                      <span :class="sslBadgeColor(row.server.ssl_mode)" class="font-medium">{{ sslBadgeLabel(row.server.ssl_mode) }}</span>
+                    </td>
+                    <td class="px-4 py-3">
+                      <span class="inline-flex items-center gap-1.5 text-muted">
+                        <Icon :icon="serverTypeIcon(row.server)" class="h-4 w-4" />
+                        {{ serverTypeLabel(row.server) }}
+                      </span>
+                    </td>
+                    <td class="px-4 py-3">
+                      <div class="flex items-center justify-end gap-1">
+                        <button @click="openEditDomain(row.index)" class="rounded-lg border border-border p-1.5 text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan" title="Edit">
+                          <Icon icon="mdi:pencil-outline" class="h-4 w-4" />
+                        </button>
+                        <button @click="removeServer(row.index)" class="rounded-lg border border-border p-1.5 text-muted transition hover:border-red-400/50 hover:bg-red-500/10 hover:text-red-400" title="Remove">
+                          <Icon icon="mdi:trash-can-outline" class="h-4 w-4" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Domain tree: root -> subdomains / wildcards (card view) -->
+          <template v-if="domainViewMode === 'cards'">
           <div
             v-for="group in domainTree"
             :key="group.root"
@@ -3396,6 +3502,7 @@ watch(activeTab, (tab) => {
               </div>
             </div>
           </div>
+          </template>
         </div>
 
         <!-- SSL tab removed — content moved into the General tab -->
