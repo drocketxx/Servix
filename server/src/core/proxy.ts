@@ -1,5 +1,5 @@
-import { request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
-import { request as httpsRequest } from 'node:https';
+import { request as httpRequest, type IncomingMessage, type ServerResponse, Agent as HttpAgent } from 'node:http';
+import { request as httpsRequest, Agent as HttpsAgent } from 'node:https';
 import type { Duplex } from 'node:stream';
 import type { LocationConfig } from '../config/types.ts';
 import { buildForwardHeaders } from './headers.ts';
@@ -9,6 +9,13 @@ export interface ProxyResult {
   status: number;
   duration: number;
 }
+
+// Shared keep-alive agents so connections to upstream backends are reused
+// across requests. Without this, Node's default agent closes the socket after
+// each response (because we no longer force `Connection: close`), and the
+// default maxSockets (Infinity) would still open a new socket per request.
+const httpAgent = new HttpAgent({ keepAlive: true, maxSockets: 256, keepAliveMsecs: 1000 });
+const httpsAgent = new HttpsAgent({ keepAlive: true, maxSockets: 256, keepAliveMsecs: 1000 });
 
 /** Upstream timeout (ms). A hung backend must not hold the client forever. */
 const PROXY_TIMEOUT_MS = (() => {
@@ -109,6 +116,8 @@ export function proxyRequest(
         // buildForwardHeaders with `${hostname}:${port}` (the upstream's own
         // address), so the backend never sees the client's original Host.
         setHost: false,
+        // Reuse pooled keep-alive connections to the upstream.
+        agent: isHttps ? httpsAgent : httpAgent,
       },
       (proxyRes) => {
         res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
@@ -191,6 +200,7 @@ export function proxyUpgrade(
     headers,
     // Preserve the client's original Host header (see proxyRequest).
     setHost: false,
+    agent: isHttps ? httpsAgent : httpAgent,
   });
 
   proxyReq.on('upgrade', (proxyRes, proxySocket, proxyHead) => {

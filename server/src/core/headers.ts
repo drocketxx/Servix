@@ -78,7 +78,9 @@ export function buildForwardHeaders(
 
   // Default sensible headers (like nginx defaults)
   headers['host'] = vars.host;
-  headers['connection'] = 'close';
+  // Keep-alive to the upstream by default so connections are reused instead of
+  // paying a full TCP (+TLS) handshake on every request. A forced
+  // `Connection: close` here was the main reason responses felt serialized.
   headers['x-forwarded-for'] = vars.proxy_add_x_forwarded_for;
   headers['x-forwarded-proto'] = vars.scheme;
   headers['x-forwarded-host'] = vars.host;
