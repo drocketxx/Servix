@@ -2880,6 +2880,7 @@ watch(activeTab, (tab) => {
                     <th class="px-4 py-3 font-medium">Type</th>
                     <th class="px-4 py-3 font-medium">Port</th>
                     <th class="px-4 py-3 font-medium">SSL</th>
+                    <th class="px-4 py-3 font-medium">Status</th>
                     <th class="px-4 py-3 font-medium">Target</th>
                     <th class="px-4 py-3 text-right font-medium">Actions</th>
                   </tr>
@@ -2933,6 +2934,39 @@ watch(activeTab, (tab) => {
                         <span :class="sslBadgeColor(row.server.ssl_mode)" class="font-medium">{{ sslBadgeLabel(row.server.ssl_mode) }}</span>
                       </td>
                       <td class="px-4 py-3">
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          <template v-if="row.server.cloudflare?.enabled">
+                            <span v-if="zoneStatus[cleanDomain(row.server)]?.loading" class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
+                              <Icon icon="mdi:loading" class="h-3 w-3 animate-spin" />
+                              Checking…
+                            </span>
+                            <span v-else-if="zoneStatus[cleanDomain(row.server)]?.error" class="inline-flex items-center gap-1 rounded-full bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-400" :title="zoneStatus[cleanDomain(row.server)].error ?? ''">
+                              <Icon icon="mdi:alert-circle" class="h-3 w-3" />
+                              Error
+                            </span>
+                            <span v-else-if="zoneBadge(cleanDomain(row.server))" :class="zoneBadge(cleanDomain(row.server))!.cls" class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium">
+                              <Icon :icon="zoneBadge(cleanDomain(row.server))!.icon" class="h-3 w-3" />
+                              {{ zoneBadge(cleanDomain(row.server))!.label }}
+                            </span>
+                          </template>
+                          <template v-if="row.server.ssl_mode === 'letsencrypt'">
+                            <span v-if="certStatus[cleanDomain(row.server)]?.loading" class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
+                              <Icon icon="mdi:loading" class="h-3 w-3 animate-spin" />
+                              Checking…
+                            </span>
+                            <span v-else-if="certStatus[cleanDomain(row.server)]?.error" class="inline-flex items-center gap-1 rounded-full bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-400" :title="certStatus[cleanDomain(row.server)].error ?? ''">
+                              <Icon icon="mdi:alert-circle" class="h-3 w-3" />
+                              Error
+                            </span>
+                            <span v-else-if="certBadge(cleanDomain(row.server))" :class="certBadge(cleanDomain(row.server))!.cls" class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium" :title="certBadge(cleanDomain(row.server))!.title">
+                              <Icon :icon="certBadge(cleanDomain(row.server))!.icon" class="h-3 w-3" :class="{ 'animate-spin': certBadge(cleanDomain(row.server))!.spin }" />
+                              {{ certBadge(cleanDomain(row.server))!.label }}
+                            </span>
+                          </template>
+                          <span v-if="!row.server.cloudflare?.enabled && row.server.ssl_mode !== 'letsencrypt'" class="text-muted">—</span>
+                        </div>
+                      </td>
+                      <td class="px-4 py-3">
                         <span class="inline-flex items-center gap-1.5 text-muted">
                           <Icon :icon="serverTypeIcon(row.server)" class="h-4 w-4" />
                           {{ serverTypeLabel(row.server) }}
@@ -2977,6 +3011,39 @@ watch(activeTab, (tab) => {
                         <td class="px-4 py-2.5 tabular-nums text-muted">{{ sub.server.listen }}</td>
                         <td class="px-4 py-2.5">
                           <span :class="sslBadgeColor(sub.server.ssl_mode)" class="font-medium">{{ sslBadgeLabel(sub.server.ssl_mode) }}</span>
+                        </td>
+                        <td class="px-4 py-2.5">
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            <template v-if="sub.server.cloudflare?.enabled">
+                              <span v-if="zoneStatus[cleanDomain(sub.server)]?.loading" class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
+                                <Icon icon="mdi:loading" class="h-3 w-3 animate-spin" />
+                                Checking…
+                              </span>
+                              <span v-else-if="zoneStatus[cleanDomain(sub.server)]?.error" class="inline-flex items-center gap-1 rounded-full bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-400" :title="zoneStatus[cleanDomain(sub.server)].error ?? ''">
+                                <Icon icon="mdi:alert-circle" class="h-3 w-3" />
+                                Error
+                              </span>
+                              <span v-else-if="zoneBadge(cleanDomain(sub.server))" :class="zoneBadge(cleanDomain(sub.server))!.cls" class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium">
+                                <Icon :icon="zoneBadge(cleanDomain(sub.server))!.icon" class="h-3 w-3" />
+                                {{ zoneBadge(cleanDomain(sub.server))!.label }}
+                              </span>
+                            </template>
+                            <template v-if="sub.server.ssl_mode === 'letsencrypt'">
+                              <span v-if="certStatus[cleanDomain(sub.server)]?.loading" class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
+                                <Icon icon="mdi:loading" class="h-3 w-3 animate-spin" />
+                                Checking…
+                              </span>
+                              <span v-else-if="certStatus[cleanDomain(sub.server)]?.error" class="inline-flex items-center gap-1 rounded-full bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-400" :title="certStatus[cleanDomain(sub.server)].error ?? ''">
+                                <Icon icon="mdi:alert-circle" class="h-3 w-3" />
+                                Error
+                              </span>
+                              <span v-else-if="certBadge(cleanDomain(sub.server))" :class="certBadge(cleanDomain(sub.server))!.cls" class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium" :title="certBadge(cleanDomain(sub.server))!.title">
+                                <Icon :icon="certBadge(cleanDomain(sub.server))!.icon" class="h-3 w-3" :class="{ 'animate-spin': certBadge(cleanDomain(sub.server))!.spin }" />
+                                {{ certBadge(cleanDomain(sub.server))!.label }}
+                              </span>
+                            </template>
+                            <span v-if="!sub.server.cloudflare?.enabled && sub.server.ssl_mode !== 'letsencrypt'" class="text-muted">—</span>
+                          </div>
                         </td>
                         <td class="px-4 py-2.5">
                           <span class="inline-flex items-center gap-1.5 text-muted">
