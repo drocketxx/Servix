@@ -69,15 +69,26 @@ export function serveUi(req: IncomingMessage, res: ServerResponse, basePath: str
     if (existsSync(filePath)) {
       const ext = extname(filePath).toLowerCase();
       const mime = MIME[ext] ?? 'application/octet-stream';
-      res.writeHead(200, { 'content-type': mime, 'content-length': statSync(filePath).size });
+      // Vite emits content-hashed filenames, so assets can be cached forever.
+      res.writeHead(200, {
+        'content-type': mime,
+        'content-length': statSync(filePath).size,
+        'cache-control': 'public, max-age=31536000, immutable',
+      });
       res.end(readFileSync(filePath));
       return true;
     }
   }
 
-  // SPA fallback: serve index.html for any other path
+  // SPA fallback: serve index.html for any other path. Never cache it, so a
+  // `servix update` (which changes the hashed asset filenames) is picked up on
+  // the next reload instead of serving a stale bundle.
   const indexPath = join(UI_DIST, 'index.html');
-  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-length': statSync(indexPath).size });
+  res.writeHead(200, {
+    'content-type': 'text/html; charset=utf-8',
+    'content-length': statSync(indexPath).size,
+    'cache-control': 'no-cache',
+  });
   res.end(readFileSync(indexPath));
   return true;
 }
