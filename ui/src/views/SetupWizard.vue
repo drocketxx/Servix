@@ -1100,6 +1100,10 @@ let statusStreamUnsubscribe: (() => void) | null = null
 async function refreshStatusesOnReload() {
   try {
     const fresh = await getConfig()
+    // Don't clobber unsaved in-memory edits: if the user has changed something
+    // (dirty) but not yet clicked Save & Publish, a reload event (from another
+    // tab or a deploy) would otherwise revert their edit.
+    if (dirty.value) return
     config.value = fresh
     normalizeConfig()
     normalizeServers()
@@ -1179,14 +1183,23 @@ function normalizeConfig() {
 
 function normalizeServers() {
   for (const server of config.value.servers ?? []) {
-    if (server.cloudflare?.enabled) {
-      server.ssl_mode = 'cloudflare'
-    } else if (server.ssl) {
-      server.ssl_mode = 'letsencrypt'
-    } else {
-      server.ssl_mode = 'none'
+    // Trust an explicit ssl_mode as the source of truth; only derive it from the
+    // legacy `ssl`/`cloudflare.enabled` flags when it is missing. Previously this
+    // always re-derived ssl_mode from `ssl`, which could revert an edit back to
+    // Let's Encrypt after a reload.
+    if (!server.ssl_mode) {
+      if (server.cloudflare?.enabled) {
+        server.ssl_mode = 'cloudflare'
+      } else if (server.ssl) {
+        server.ssl_mode = 'letsencrypt'
+      } else {
+        server.ssl_mode = 'none'
+      }
     }
     server.cloudflare = server.cloudflare || { proxy: true, ssl_mode: 'flexible', automatic_https_rewrites: 'on' }
+    // Keep the legacy `ssl`/`cloudflare.enabled` flags in sync with ssl_mode so
+    // the server (which reads `ssl` for the HTTPS redirect) matches the UI.
+    syncServerFields(server)
   }
 }
 
