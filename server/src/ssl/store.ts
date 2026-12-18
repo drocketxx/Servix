@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 export interface CertStore {
@@ -62,5 +62,16 @@ export class CertificateStore {
     const c = this.load(domain);
     if (!c) return null;
     return readFileSync(c.keyPath, 'utf-8');
+  }
+
+  /** Last-modified time of the cert file (ms), or 0 when absent. */
+  certMtimeMs(domain: string): number {
+    const c = this.load(domain);
+    if (!c) return 0;
+    try {
+      return statSync(c.certPath).mtimeMs;
+    } catch {
+      return 0;
+    }
   }
 }

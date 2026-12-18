@@ -1,5 +1,5 @@
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
-import { createSecureContext } from 'node:tls';
+import { createSecureContext, type SecureContext } from 'node:tls';
 import { createSecureServer, type Http2SecureServer } from 'node:http2';
 import { CertificateStore } from '../ssl/store.ts';
 import type { ServixConfig } from '../config/types.ts';
@@ -17,14 +17,30 @@ export interface TlsContext {
  * issued *after* startup (e.g. via Let's Encrypt) are picked up immediately.
  */
 export function createTlsServer(context: TlsContext): HttpsServer | Http2SecureServer {
+  // Cache SecureContext per domain. Building a SecureContext requires parsing
+  // the cert + key (expensive crypto) and the previous code re-read both PEM
+  // files from disk AND rebuilt the context on EVERY TLS handshake — a major
+  // bottleneck when keep-alive is off and each request opens a new connection.
+  // The cache is invalidated when the cert file's mtime changes, so renewals
+  // are still picked up without a restart.
+  const ctxCache = new Map<string, { mtimeMs: number; ctx: SecureContext }>();
+
   // Build a SecureContext for a domain (Node 20+ requires a SecureContext,
   // not a plain { key, cert } object, in the SNI callback).
-  const contextFor = (domain: string): ReturnType<typeof createSecureContext> | null => {
+  const contextFor = (domain: string): SecureContext | null => {
+    const store = context.store.load(domain);
+    if (!store) return null;
+    const mtimeMs = context.store.certMtimeMs(domain);
+    const cached = ctxCache.get(domain);
+    if (cached && cached.mtimeMs === mtimeMs) return cached.ctx;
+
     const certPem = context.store.getCertPem(domain);
     const keyPem = context.store.getKeyPem(domain);
     if (!certPem || !keyPem) return null;
     try {
-      return createSecureContext({ cert: certPem, key: keyPem });
+      const ctx = createSecureContext({ cert: certPem, key: keyPem });
+      ctxCache.set(domain, { mtimeMs, ctx });
+      return ctx;
     } catch {
       return null;
     }
