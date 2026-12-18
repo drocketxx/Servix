@@ -21,8 +21,10 @@ declare module 'acme-client' {
     constructor(options: {
       directoryUrl: string;
       accountKey: string | Buffer;
+      accountUrl?: string;
     });
     createAccount(options: { termsOfServiceAgreed: boolean; contact: string[] }): Promise<{ key: unknown }>;
+    getAccountUrl(): string;
     createOrder(options: { identifiers: { type: string; value: string }[] }): Promise<unknown>;
     getAuthorizations(order: unknown): Promise<unknown[]>;
     getChallengeKeyAuthorization(challenge: unknown): Promise<string>;

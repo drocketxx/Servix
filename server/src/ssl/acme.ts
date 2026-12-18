@@ -10,6 +10,7 @@ const { Client, crypto: acmeCrypto } = acmeClient as any;
 
 const DIRECTORY_URL = process.env.SERVIX_ACME_URL ?? 'https://acme-v02.api.letsencrypt.org/directory';
 const ACCOUNT_KEY_PATH = 'account-key.pem';
+const ACCOUNT_URL_PATH = 'account-url.txt';
 
 interface AccountKey {
   key: string;
@@ -49,15 +50,25 @@ export class AcmeManager {
     }
     const accountKey = this.accountKey;
 
+    // Persist the ACME account URL so a restart reuses the same account instead
+    // of re-registering (which failed with "No account URL found").
+    const urlPath = join(this.accountDir, ACCOUNT_URL_PATH);
+    const accountUrl = existsSync(urlPath) ? readFileSync(urlPath, 'utf-8').trim() : null;
+
     this.client = new Client({
       directoryUrl: DIRECTORY_URL,
       accountKey,
+      accountUrl: accountUrl || undefined,
     });
 
     await this.client.createAccount({
       termsOfServiceAgreed: true,
       contact: [],
     });
+
+    // Persist the account URL returned by createAccount for the next run.
+    const url = this.client.getAccountUrl?.();
+    if (url) writeFileSync(urlPath, url, 'utf-8');
 
     return this.client;
   }
