@@ -106,13 +106,26 @@ export class RequestLogStore {
 
   add(entry: RequestLogEntry): void {
     this.entries.push(entry);
-    this.prune();
+    // Prune lazily: only when the oldest entry has actually expired. The
+    // previous `prune()` ran `filter()` over the whole array on EVERY add —
+    // O(n) per request, O(n²) total — which pegged the CPU at 100% once the
+    // primary aggregated logs from every cluster worker.
+    if (this.entries.length > 0) {
+      const cutoff = Date.now() - this.retentionMs;
+      if (this.entries[0].timestamp < cutoff) {
+        this.prune();
+      }
+    }
     this.persist(entry);
   }
 
   private prune(): void {
     const cutoff = Date.now() - this.retentionMs;
-    this.entries = this.entries.filter((e) => e.timestamp >= cutoff);
+    // Entries are appended in timestamp order, so we can drop from the front
+    // instead of filtering the whole array.
+    let i = 0;
+    while (i < this.entries.length && this.entries[i].timestamp < cutoff) i++;
+    if (i > 0) this.entries.splice(0, i);
   }
 
   /** Rewrite the log file so pruned entries are actually dropped from disk. */
