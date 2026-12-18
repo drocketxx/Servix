@@ -100,9 +100,12 @@ function main() {
   const certStore = new CertificateStore('certs');
   const acme = new AcmeManager(certStore);
 
+  let currentConfig: ServixConfig = config;
+
   // Cluster IPC: route log entries (worker -> primary), broadcast events
-  // (primary <-> workers), and HTTP-01 challenge tokens (primary -> workers)
-  // so the dashboard and ACME issuance stay consistent across processes.
+  // (primary <-> workers), HTTP-01 challenge tokens (primary -> workers), and
+  // config reloads (worker -> primary -> all workers) so the dashboard, ACME
+  // issuance, and routing stay consistent across processes.
   if (cluster.isWorker) {
     process.on('message', (msg: any) => {
       if (msg?.type === 'servix:broadcast') {
@@ -112,6 +115,12 @@ function main() {
         // Encrypt's request (which may hit any worker) finds it.
         if (msg.action === 'set') http01Challenges.set(msg.token, msg.value);
         else if (msg.action === 'delete') http01Challenges.delete(msg.token);
+      } else if (msg?.type === 'servix:config') {
+        // A config reload from the primary — apply it so every worker routes
+        // with the same (new) config instead of a stale copy.
+        currentConfig = msg.config;
+        setTrustedProxies(currentConfig.trusted_proxies);
+        invalidateServerIndex();
       }
     });
   } else {
@@ -132,11 +141,19 @@ function main() {
         for (const id in cluster.workers) {
           cluster.workers[id]?.send({ type: 'servix:http01', action: msg.action, token: msg.token, value: msg.value });
         }
+      } else if (msg.type === 'servix:config') {
+        // A worker reloaded the config (e.g. via POST /api/config) — update the
+        // primary's own copy (used by the renew scheduler) and fan the new
+        // config out to every worker so they all drop their stale copy.
+        currentConfig = msg.config;
+        setTrustedProxies(currentConfig.trusted_proxies);
+        invalidateServerIndex();
+        for (const id in cluster.workers) {
+          cluster.workers[id]?.send({ type: 'servix:config', config: msg.config });
+        }
       }
     });
   }
-
-  let currentConfig: ServixConfig = config;
 
   const renewScheduler = new RenewScheduler(certStore, acme, () => currentConfig);
   const certIssuer = new CertIssuer(certStore, acme);
@@ -189,6 +206,16 @@ function main() {
       // drop the cached hostname index to avoid serving a stale domain list.
       invalidateServerIndex();
       console.log('[servix] config reloaded');
+      // In cluster mode, propagate the new config to every worker so they all
+      // route with it (otherwise only this worker sees the change and other
+      // workers keep serving the stale config).
+      if (cluster.isWorker) {
+        process.send?.({ type: 'servix:config', config: newConfig });
+      } else {
+        for (const id in cluster.workers) {
+          cluster.workers[id]?.send({ type: 'servix:config', config: newConfig });
+        }
+      }
       // Notify connected UI clients so they refresh their domain list + statuses
       broadcast({ type: 'reload' });
       // Kick off Let's Encrypt issuance for any domain that now needs a cert
