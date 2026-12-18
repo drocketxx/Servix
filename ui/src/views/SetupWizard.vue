@@ -1326,25 +1326,47 @@ function groupSubdomainCount(group: DomainTreeNode): number {
   return group.children.length
 }
 
-// Flat list of every server (root + subdomain) for the table view.
+// Grouped list for the table view: each top-level row is a root domain (or a
+// subdomain-only group), with its subdomains nested for expand/collapse.
 interface DomainRow {
   server: any
   index: number
   kind: 'root' | 'subdomain'
   label: string
+  subdomains: DomainRow[]
 }
 const domainRows = computed<DomainRow[]>(() => {
   const rows: DomainRow[] = []
   for (const group of domainTree.value) {
+    const subdomains: DomainRow[] = group.children.map((child) => ({
+      server: child.server,
+      index: child.index,
+      kind: 'subdomain' as const,
+      label: child.server.server_name || child.label,
+      subdomains: [],
+    }))
     if (group.rootServer) {
-      rows.push({ server: group.rootServer.server, index: group.rootServer.index, kind: 'root', label: group.rootServer.server.server_name || 'Unnamed domain' })
-    }
-    for (const child of group.children) {
-      rows.push({ server: child.server, index: child.index, kind: 'subdomain', label: child.server.server_name || child.label })
+      rows.push({
+        server: group.rootServer.server,
+        index: group.rootServer.index,
+        kind: 'root',
+        label: group.rootServer.server.server_name || 'Unnamed domain',
+        subdomains,
+      })
+    } else if (subdomains.length > 0) {
+      // Subdomains whose root domain isn't configured: surface the first one as
+      // the row and keep the rest nested.
+      rows.push({ ...subdomains[0], subdomains: subdomains.slice(1) })
     }
   }
   return rows
 })
+
+// Which root rows are expanded in the table view.
+const expandedTableRows = reactive<Record<number, boolean>>({})
+function toggleTableRow(index: number) {
+  expandedTableRows[index] = !expandedTableRows[index]
+}
 
 // Groups with many entries can be collapsed to keep the list scannable
 const collapsedGroups = reactive<Record<string, boolean>>({})
@@ -2863,49 +2885,118 @@ watch(activeTab, (tab) => {
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-border/40">
-                  <tr v-for="row in domainRows" :key="row.index" class="transition hover:bg-white/[0.03]">
-                    <td class="max-w-[260px] px-4 py-3">
-                      <a
-                        :href="domainUrl(row.server.server_name)"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        class="inline-flex items-center gap-1.5 break-all font-medium text-white transition hover:text-cyan hover:underline"
-                        :title="`Open ${row.server.server_name} in a new tab`"
-                      >
-                        <span class="truncate">{{ row.server.server_name || 'Unnamed domain' }}</span>
-                        <Icon icon="mdi:open-in-new" class="h-3.5 w-3.5 shrink-0 text-muted" />
-                      </a>
-                    </td>
-                    <td class="px-4 py-3">
-                      <span
-                        class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
-                        :class="row.kind === 'root' ? 'bg-cyan-500/10 text-cyan' : 'bg-white/5 text-muted'"
-                      >
-                        <Icon :icon="row.kind === 'root' ? 'mdi:earth' : 'mdi:subdirectory-arrow-right'" class="h-3 w-3" />
-                        {{ row.kind === 'root' ? 'Root' : 'Subdomain' }}
-                      </span>
-                    </td>
-                    <td class="px-4 py-3 tabular-nums text-muted">{{ row.server.listen }}</td>
-                    <td class="px-4 py-3">
-                      <span :class="sslBadgeColor(row.server.ssl_mode)" class="font-medium">{{ sslBadgeLabel(row.server.ssl_mode) }}</span>
-                    </td>
-                    <td class="px-4 py-3">
-                      <span class="inline-flex items-center gap-1.5 text-muted">
-                        <Icon :icon="serverTypeIcon(row.server)" class="h-4 w-4" />
-                        {{ serverTypeLabel(row.server) }}
-                      </span>
-                    </td>
-                    <td class="px-4 py-3">
-                      <div class="flex items-center justify-end gap-1">
-                        <button @click="openEditDomain(row.index)" class="rounded-lg border border-border p-1.5 text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan" title="Edit">
-                          <Icon icon="mdi:pencil-outline" class="h-4 w-4" />
-                        </button>
-                        <button @click="removeServer(row.index)" class="rounded-lg border border-border p-1.5 text-muted transition hover:border-red-400/50 hover:bg-red-500/10 hover:text-red-400" title="Remove">
-                          <Icon icon="mdi:trash-can-outline" class="h-4 w-4" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
+                  <template v-for="row in domainRows" :key="row.index">
+                    <tr
+                      class="cursor-pointer transition hover:bg-white/[0.03]"
+                      :class="row.subdomains.length > 0 ? '' : 'cursor-default'"
+                      @click="row.subdomains.length > 0 && toggleTableRow(row.index)"
+                    >
+                      <td class="max-w-[260px] px-4 py-3">
+                        <div class="flex items-center gap-1.5">
+                          <button
+                            v-if="row.subdomains.length > 0"
+                            class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted transition hover:text-cyan"
+                            :aria-expanded="!!expandedTableRows[row.index]"
+                            :title="expandedTableRows[row.index] ? 'Collapse subdomains' : 'Expand subdomains'"
+                            @click.stop="toggleTableRow(row.index)"
+                          >
+                            <Icon :icon="expandedTableRows[row.index] ? 'mdi:chevron-down' : 'mdi:chevron-right'" class="h-4 w-4" />
+                          </button>
+                          <span v-else class="h-5 w-5 shrink-0"></span>
+                          <a
+                            :href="domainUrl(row.server.server_name)"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            class="inline-flex items-center gap-1.5 break-all font-medium text-white transition hover:text-cyan hover:underline"
+                            :title="`Open ${row.server.server_name} in a new tab`"
+                            @click.stop
+                          >
+                            <span class="truncate">{{ row.server.server_name || 'Unnamed domain' }}</span>
+                            <Icon icon="mdi:open-in-new" class="h-3.5 w-3.5 shrink-0 text-muted" />
+                          </a>
+                          <span v-if="row.subdomains.length > 0" class="ml-1 inline-flex items-center gap-1 rounded-full bg-white/5 px-1.5 py-0.5 text-[10px] font-medium text-muted">
+                            {{ row.subdomains.length }}
+                          </span>
+                        </div>
+                      </td>
+                      <td class="px-4 py-3">
+                        <span
+                          class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
+                          :class="row.kind === 'root' ? 'bg-cyan-500/10 text-cyan' : 'bg-white/5 text-muted'"
+                        >
+                          <Icon :icon="row.kind === 'root' ? 'mdi:earth' : 'mdi:subdirectory-arrow-right'" class="h-3 w-3" />
+                          {{ row.kind === 'root' ? 'Root' : 'Subdomain' }}
+                        </span>
+                      </td>
+                      <td class="px-4 py-3 tabular-nums text-muted">{{ row.server.listen }}</td>
+                      <td class="px-4 py-3">
+                        <span :class="sslBadgeColor(row.server.ssl_mode)" class="font-medium">{{ sslBadgeLabel(row.server.ssl_mode) }}</span>
+                      </td>
+                      <td class="px-4 py-3">
+                        <span class="inline-flex items-center gap-1.5 text-muted">
+                          <Icon :icon="serverTypeIcon(row.server)" class="h-4 w-4" />
+                          {{ serverTypeLabel(row.server) }}
+                        </span>
+                      </td>
+                      <td class="px-4 py-3">
+                        <div class="flex items-center justify-end gap-1" @click.stop>
+                          <button v-if="row.kind === 'root'" @click="openAddSubdomain(row.server)" class="flex items-center gap-1 rounded-lg border border-border px-2 py-1.5 text-xs text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan" title="Add a subdomain under this domain">
+                            <Icon icon="mdi:subdirectory-arrow-right" class="h-3.5 w-3.5" />
+                            Add subdomain
+                          </button>
+                          <button @click="openEditDomain(row.index)" class="rounded-lg border border-border p-1.5 text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan" title="Edit">
+                            <Icon icon="mdi:pencil-outline" class="h-4 w-4" />
+                          </button>
+                          <button @click="removeServer(row.index)" class="rounded-lg border border-border p-1.5 text-muted transition hover:border-red-400/50 hover:bg-red-500/10 hover:text-red-400" title="Remove">
+                            <Icon icon="mdi:trash-can-outline" class="h-4 w-4" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                    <!-- Expanded subdomains -->
+                    <template v-if="expandedTableRows[row.index]">
+                      <tr v-for="sub in row.subdomains" :key="sub.index" class="bg-bg/30 transition hover:bg-white/[0.03]">
+                        <td class="px-4 py-2.5 pl-12">
+                          <a
+                            :href="domainUrl(sub.server.server_name)"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            class="inline-flex items-center gap-1.5 break-all text-sm text-white/80 transition hover:text-cyan hover:underline"
+                            :title="`Open ${sub.server.server_name} in a new tab`"
+                          >
+                            <span class="truncate">{{ sub.server.server_name || sub.label }}</span>
+                            <Icon icon="mdi:open-in-new" class="h-3.5 w-3.5 shrink-0 text-muted" />
+                          </a>
+                        </td>
+                        <td class="px-4 py-2.5">
+                          <span class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
+                            <Icon icon="mdi:subdirectory-arrow-right" class="h-3 w-3" />
+                            Subdomain
+                          </span>
+                        </td>
+                        <td class="px-4 py-2.5 tabular-nums text-muted">{{ sub.server.listen }}</td>
+                        <td class="px-4 py-2.5">
+                          <span :class="sslBadgeColor(sub.server.ssl_mode)" class="font-medium">{{ sslBadgeLabel(sub.server.ssl_mode) }}</span>
+                        </td>
+                        <td class="px-4 py-2.5">
+                          <span class="inline-flex items-center gap-1.5 text-muted">
+                            <Icon :icon="serverTypeIcon(sub.server)" class="h-4 w-4" />
+                            {{ serverTypeLabel(sub.server) }}
+                          </span>
+                        </td>
+                        <td class="px-4 py-2.5">
+                          <div class="flex items-center justify-end gap-1">
+                            <button @click="openEditDomain(sub.index)" class="rounded-lg border border-border p-1.5 text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan" title="Edit">
+                              <Icon icon="mdi:pencil-outline" class="h-4 w-4" />
+                            </button>
+                            <button @click="removeServer(sub.index)" class="rounded-lg border border-border p-1.5 text-muted transition hover:border-red-400/50 hover:bg-red-500/10 hover:text-red-400" title="Remove">
+                              <Icon icon="mdi:trash-can-outline" class="h-4 w-4" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    </template>
+                  </template>
                 </tbody>
               </table>
             </div>
