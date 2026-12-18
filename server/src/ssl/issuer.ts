@@ -78,6 +78,7 @@ export class CertIssuer {
       const state = this.states.get(domain);
       if (state && state.phase === 'error' && state.attempts >= MAX_ATTEMPTS) continue;
 
+      console.log(`[servix] issuing cert for ${domain}`);
       void this.issue(domain, server.ssl_email || config.ssl_email || 'admin@localhost');
     }
   }
@@ -155,6 +156,7 @@ export class CertIssuer {
       setStep('dns_check');
       const dnsError = await this.checkDns(domain);
       if (dnsError) {
+        console.error(`[servix] cert issuance for ${domain} aborted: ${dnsError}`);
         throw new Error(dnsError);
       }
 
@@ -168,6 +170,7 @@ export class CertIssuer {
       this.states.set(domain, { phase: 'done', error: null, started_at: Date.now(), finished_at: Date.now(), step: null, attempts });
     } catch (e: any) {
       const rawMessage = e?.message ?? 'Certificate request failed';
+      console.error(`[servix] cert issuance for ${domain} failed: ${rawMessage}`);
       const remaining = Math.max(0, MAX_ATTEMPTS - attempts);
       const message = remaining > 0
         ? `${rawMessage} (attempt ${attempts}/${MAX_ATTEMPTS})`
