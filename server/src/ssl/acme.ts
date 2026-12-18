@@ -61,10 +61,21 @@ export class AcmeManager {
       accountUrl: accountUrl || undefined,
     });
 
-    await this.client.createAccount({
-      termsOfServiceAgreed: true,
-      contact: [],
-    });
+    // Recover the account URL. First try to return the existing account (the
+    // key may already be registered from a previous run where the URL was never
+    // persisted); if that fails (fresh key), create a new account.
+    try {
+      await this.client.createAccount({
+        termsOfServiceAgreed: true,
+        contact: [],
+        onlyReturnExisting: true,
+      } as any);
+    } catch {
+      await this.client.createAccount({
+        termsOfServiceAgreed: true,
+        contact: [],
+      });
+    }
 
     // Persist the account URL returned by createAccount for the next run.
     const url = this.client.getAccountUrl?.();
