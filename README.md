@@ -7,7 +7,7 @@
 ### Core (Nginx-equivalent)
 - ✅ Reverse Proxy (HTTP/HTTPS upstream)
 - ✅ WebSocket upgrade (`Connection: Upgrade`)
-- ✅ `proxy_set_header` (nginx-style variables: `$host`, `$remote_addr`, `$scheme`, `$proxy_add_x_forwarded_for`, etc.)
+- ✅ `proxy_set_header` (nginx-style variables: `$host`, `$remote_addr`, `$scheme`, `$proxy_add_x_forwarded_for`, `$http_upgrade`, `$connection_upgrade`, etc.)
 - ✅ Wildcard `server_name` (`*.test.com`)
 - ✅ Static file serving (with path-traversal guard)
 - ✅ HTTP → HTTPS redirect (301)

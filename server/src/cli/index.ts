@@ -539,19 +539,14 @@ async function cmdUpdate(args: string[]): Promise<void> {
   const { mkdtempSync, rmSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { execFileSync } = await import('node:child_process');
+  const { extractZip } = await import('./zip.ts');
   const temp = mkdtempSync(join(tmpdir(), 'servix-update-'));
   try {
-    const zip = join(temp, 'servix.zip');
     const res = await fetch(url);
     if (!res.ok) fail(`download failed (HTTP ${res.status})`);
-    writeFileSync(zip, Buffer.from(await res.arrayBuffer()));
-
-    // Extract: PowerShell on Windows, unzip elsewhere.
-    if (process.platform === 'win32') {
-      execFileSync('powershell', ['-NoProfile', '-Command', `Expand-Archive -LiteralPath '${zip}' -DestinationPath '${temp}' -Force`], { stdio: 'inherit' });
-    } else {
-      execFileSync('unzip', ['-q', zip, '-d', temp], { stdio: 'inherit' });
-    }
+    // Extract with a built-in, dependency-free unzip so `servix update` works
+    // on minimal servers that have no `unzip` binary installed.
+    extractZip(Buffer.from(await res.arrayBuffer()), temp);
     const { readdirSync } = await import('node:fs');
     const srcDir = readdirSync(temp, { withFileTypes: true })
       .filter((e) => e.isDirectory() && e.name.startsWith('Servix-'))

@@ -146,19 +146,20 @@ function main() {
     const pathOnly = url.split('?')[0];
 
     // API routes → Express app. Only requests that reach the admin API on a
-    // trusted host are allowed, so a customer domain pointing at this server
-    // cannot reach /api/login or any other admin endpoint.
+    // trusted host are handled here; a customer domain pointing at this server
+    // must have its own /api/* requests forwarded to its backend, so anything
+    // that is not an admin request falls through to the normal proxy routing.
     if (url.startsWith('/api/')) {
       // The GitHub webhook is authenticated by its HMAC signature and must be
       // reachable on the public domain, so it bypasses the admin-host guard.
       const isWebhook = pathOnly === '/api/webhook/github';
-      if (!isWebhook && !isAdminHost(req, currentConfig)) {
-        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
-        res.end('Not Found');
+      if (isWebhook || isAdminHost(req, currentConfig)) {
+        wizardApp(req, res);
         return true;
       }
-      wizardApp(req, res);
-      return true;
+      // Not an admin host: fall through so the customer's /api/* request is
+      // proxied to its upstream backend instead of being swallowed here.
+      return false;
     }
 
     // Wizard path → serve UI (SPA). The dashboard is reachable on any host via

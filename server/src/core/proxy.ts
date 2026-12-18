@@ -87,6 +87,10 @@ export function proxyRequest(
         path,
         method: req.method,
         headers,
+        // Without this, Node replaces the `host` header we set in
+        // buildForwardHeaders with `${hostname}:${port}` (the upstream's own
+        // address), so the backend never sees the client's original Host.
+        setHost: false,
       },
       (proxyRes) => {
         res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
@@ -167,6 +171,8 @@ export function proxyUpgrade(
     path: req.url ?? '/',
     method: req.method,
     headers,
+    // Preserve the client's original Host header (see proxyRequest).
+    setHost: false,
   });
 
   proxyReq.on('upgrade', (proxyRes, proxySocket, proxyHead) => {

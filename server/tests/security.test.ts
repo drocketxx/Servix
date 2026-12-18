@@ -20,9 +20,35 @@ describe('buildForwardHeaders', () => {
     const headers = buildForwardHeaders(req);
 
     expect(headers['x-forwarded-for']).toBe('203.0.113.5');
-    expect(headers['x-real-ip']).toBeUndefined();
+    // x-real-ip is regenerated from the resolved client IP, not the spoofed value.
+    expect(headers['x-real-ip']).toBe('203.0.113.5');
     expect(headers['cf-connecting-ip']).toBeUndefined();
     expect(headers['forwarded']).toBeUndefined();
+  });
+
+  it('sets X-Real-IP by default like nginx', () => {
+    const req = fakeReq('198.51.100.7', { host: 'example.com' });
+    expect(buildForwardHeaders(req)['x-real-ip']).toBe('198.51.100.7');
+  });
+
+  it('resolves $http_upgrade and $connection_upgrade from the client upgrade header', () => {
+    const req = fakeReq('203.0.113.5', { host: 'example.com', upgrade: 'websocket' });
+    const headers = buildForwardHeaders(req, {
+      Upgrade: '$http_upgrade',
+      Connection: '$connection_upgrade',
+    });
+    expect(headers['upgrade']).toBe('websocket');
+    expect(headers['connection']).toBe('upgrade');
+  });
+
+  it('resolves $connection_upgrade to close when the client did not ask for an upgrade', () => {
+    const req = fakeReq('203.0.113.5', { host: 'example.com' });
+    const headers = buildForwardHeaders(req, {
+      Upgrade: '$http_upgrade',
+      Connection: '$connection_upgrade',
+    });
+    expect(headers['upgrade']).toBe('');
+    expect(headers['connection']).toBe('close');
   });
 
   it('keeps unrelated request headers', () => {

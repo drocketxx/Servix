@@ -8,6 +8,7 @@ export interface RequestVars {
   scheme: string;
   request_uri: string;
   proxy_add_x_forwarded_for: string;
+  upgrade: string;
 }
 
 export function buildRequestVars(req: IncomingMessage): RequestVars {
@@ -15,13 +16,14 @@ export function buildRequestVars(req: IncomingMessage): RequestVars {
   const remote_addr = resolveClientIp(req);
   const scheme = (req.socket as any).encrypted ? 'https' : 'http';
   const request_uri = req.url ?? '/';
+  const upgrade = req.headers.upgrade ?? '';
 
   // Never append the client-supplied X-Forwarded-For: a client could send
   // `X-Forwarded-For: 1.2.3.4` and the upstream would trust the forged value.
   // Only the address resolved through trusted proxies is forwarded.
   const proxy_add_x_forwarded_for = remote_addr;
 
-  return { host, remote_addr, scheme, request_uri, proxy_add_x_forwarded_for };
+  return { host, remote_addr, scheme, request_uri, proxy_add_x_forwarded_for, upgrade };
 }
 
 /**
@@ -55,6 +57,11 @@ export function resolveHeaderValue(value: string, vars: RequestVars): string {
     $request_uri: vars.request_uri,
     $proxy_add_x_forwarded_for: vars.proxy_add_x_forwarded_for,
     $http_host: vars.host,
+    $http_upgrade: vars.upgrade,
+    // nginx's `$connection_upgrade` is `upgrade` when the client asked for one
+    // and `close` otherwise — used together with `Upgrade $http_upgrade` to
+    // avoid keeping a dead connection open on a non-upgrade request.
+    $connection_upgrade: vars.upgrade ? 'upgrade' : 'close',
   };
   return value.replace(/\$[a-z_]+/gi, (m) => map[m] ?? m);
 }
@@ -75,6 +82,7 @@ export function buildForwardHeaders(
   headers['x-forwarded-for'] = vars.proxy_add_x_forwarded_for;
   headers['x-forwarded-proto'] = vars.scheme;
   headers['x-forwarded-host'] = vars.host;
+  headers['x-real-ip'] = vars.remote_addr;
 
   if (proxySetHeader) {
     for (const [key, value] of Object.entries(proxySetHeader)) {
