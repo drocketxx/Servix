@@ -2955,7 +2955,7 @@ watch(activeTab, (tab) => {
                     </tr>
                     <!-- Expanded subdomains -->
                     <template v-if="expandedTableRows[row.index]">
-                      <tr v-for="sub in row.subdomains" :key="sub.index" class="bg-bg/30 transition hover:bg-white/[0.03]">
+                      <tr v-for="sub in row.subdomains" :key="sub.index" class="bg-cyan-500/[0.06] transition hover:bg-cyan-500/[0.12]">
                         <td class="px-4 py-2.5 pl-12">
                           <a
                             :href="domainUrl(sub.server.server_name)"
