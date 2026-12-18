@@ -11,17 +11,30 @@ import { DeployManager } from './deploy/manager.ts';
 import { diagnoseDocker } from './deploy/docker.ts';
 import { createTlsServer } from './core/tls.ts';
 import { serveUi } from './wizard/ui.ts';
-import { broadcast } from './wizard/events.ts';
+import { broadcast, handleClusterMessage } from './wizard/events.ts';
 import { decryptSecret, isEncrypted, initSecrets, loadRuntimeSecrets } from './security/secrets.ts';
 import { isLoopback, normalizeIp, setTrustedProxies } from './security/trusted-proxy.ts';
 import { WebhookHandler } from './webhook/handler.ts';
 import type { ServixConfig } from './config/types.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { dirname, join } from 'node:path';
-import { networkInterfaces } from 'node:os';
+import { networkInterfaces, availableParallelism } from 'node:os';
+import cluster from 'node:cluster';
 
 const PORT = Number(process.env.SERVIX_PORT ?? 80);
 const HTTPS_PORT = Number(process.env.SERVIX_HTTPS_PORT ?? 443);
+
+/**
+ * Number of worker processes to fork. `SERVIX_WORKERS=auto` (default) uses one
+ * worker per CPU core; a positive integer fixes the count; 1 disables clustering
+ * (single-process, the previous behavior).
+ */
+function workerCount(): number {
+  const raw = process.env.SERVIX_WORKERS ?? 'auto';
+  if (raw === 'auto') return Math.max(1, availableParallelism());
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 1;
+}
 
 /** Strip the port from a Host header (`example.com:8080` → `example.com`). */
 function hostnameOf(host: string): string {
@@ -67,6 +80,12 @@ function main() {
     console.error('[servix] unhandledRejection:', reason);
   });
 
+  // In cluster mode, only the primary runs stateful singletons (deploy
+  // supervisor, renew scheduler, cert issuer) and owns the single request-log
+  // + SSE broadcast hub. Workers run the proxy hot path and forward log lines
+  // and broadcasts to the primary over IPC.
+  const isPrimary = !cluster.isWorker;
+
   const { config } = loadConfig();
   initSecrets(loadRuntimeSecrets());
   setTrustedProxies(config.trusted_proxies);
@@ -79,6 +98,30 @@ function main() {
   const logger = new Logger('logs');
   const certStore = new CertificateStore('certs');
   const acme = new AcmeManager(certStore);
+
+  // Cluster IPC: route log entries (worker -> primary) and broadcast events
+  // (primary <-> workers) so the dashboard stays consistent across processes.
+  if (cluster.isWorker) {
+    process.on('message', (msg: any) => {
+      if (msg?.type === 'servix:broadcast') {
+        handleClusterMessage(msg);
+      }
+    });
+  } else {
+    cluster.on('message', (worker, msg: any) => {
+      if (!msg || typeof msg.type !== 'string') return;
+      if (msg.type === 'servix:log') {
+        // A worker completed a request; aggregate into the single log store.
+        logStore.add(msg.entry);
+      } else if (msg.type === 'servix:broadcast') {
+        // A worker broadcast an event; fan out to every worker (the origin
+        // worker will emit it locally via handleClusterMessage).
+        for (const id in cluster.workers) {
+          cluster.workers[id]?.send({ type: 'servix:broadcast', event: msg.event });
+        }
+      }
+    });
+  }
 
   let currentConfig: ServixConfig = config;
 
@@ -186,17 +229,29 @@ function main() {
     config: currentConfig,
     getConfig: () => currentConfig,
     onRequest: (entry) => {
-      logStore.add(entry);
       logger.access(`${entry.method} ${entry.path} ${entry.status} ${entry.host} ${entry.ip} ${entry.duration}ms`);
+      if (isPrimary) {
+        logStore.add(entry);
+      } else {
+        // Workers forward entries to the primary, which owns the single
+        // request-log store and flushes it to disk (avoids interleaved writes).
+        process.send?.({ type: 'servix:log', entry });
+      }
     },
     beforeHandler: wizardHandler,
     resolveAppTarget: (appId) => deployManager.resolveAppTarget(appId),
   });
 
-  proxyServer.listen(PORT, () => {
-    console.log(`[servix] proxy listening on :${PORT}`);
-    console.log(`[servix] wizard at ${currentConfig.wizard.path}`);
-  });
+  // In cluster mode the primary only manages workers and owns shared state;
+  // workers are the ones that bind the listening socket.
+  const shouldListen = !(cluster.isPrimary && workers > 1);
+
+  if (shouldListen) {
+    proxyServer.listen(PORT, () => {
+      console.log(`[servix] proxy listening on :${PORT}`);
+      console.log(`[servix] wizard at ${currentConfig.wizard.path}`);
+    });
+  }
 
   // HTTPS server (SNI + optional HTTP/2). Always listen so certificates issued
   // after startup (Let's Encrypt) are served immediately; the SNI callback
@@ -211,28 +266,33 @@ function main() {
     },
   });
 
-  tlsServer.listen(HTTPS_PORT, () => {
-    console.log(`[servix] https listening on :${HTTPS_PORT}`);
-  });
+  if (shouldListen) {
+    tlsServer.listen(HTTPS_PORT, () => {
+      console.log(`[servix] https listening on :${HTTPS_PORT}`);
+    });
+  }
 
-  // Start auto-renew scheduler (daily check)
-  renewScheduler.start();
-  console.log('[servix] renew scheduler started');
+  // Start auto-renew scheduler (daily check) — primary only, so a cluster does
+  // not run N competing schedulers.
+  if (isPrimary) {
+    renewScheduler.start();
+    console.log('[servix] renew scheduler started');
 
-  // Start the deploy self-healing supervisor: recreates containers that were
-  // removed or died so the running replica count always matches the app config.
-  deployManager.startSupervisor(Number(process.env.SERVIX_HEAL_INTERVAL_MS ?? 5000));
-  console.log('[servix] deploy supervisor started');
+    // Start the deploy self-healing supervisor: recreates containers that were
+    // removed or died so the running replica count always matches the app config.
+    deployManager.startSupervisor(Number(process.env.SERVIX_HEAL_INTERVAL_MS ?? 5000));
+    console.log('[servix] deploy supervisor started');
 
-  // Request any missing Let's Encrypt certs on startup
-  void certIssuer.ensureAllIssued(currentConfig);
+    // Request any missing Let's Encrypt certs on startup.
+    void certIssuer.ensureAllIssued(currentConfig);
 
-  // Surface Docker environment problems at startup instead of at the first
-  // deploy, where they show up as a confusing "docker build" failure.
-  void diagnoseDocker().then((warnings) => {
-    for (const w of warnings) console.warn(`[servix] docker: ${w}`);
-    if (warnings.length === 0) console.log('[servix] docker environment OK');
-  });
+    // Surface Docker environment problems at startup instead of at the first
+    // deploy, where they show up as a confusing "docker build" failure.
+    void diagnoseDocker().then((warnings) => {
+      for (const w of warnings) console.warn(`[servix] docker: ${w}`);
+      if (warnings.length === 0) console.log('[servix] docker environment OK');
+    });
+  }
 
   // Graceful shutdown: stop accepting requests, flush runtime state, then exit.
   // Containers are intentionally left running — the supervisor adopts them on
@@ -247,11 +307,23 @@ function main() {
       deployManager.persistNow();
       // Flush any buffered request-log lines so nothing is lost on shutdown.
       logStore.flushSync();
+      // In cluster mode, terminate all workers (they exit and are not
+      // restarted because we are already shutting down).
+      if (cluster.isPrimary && workers > 1) {
+        for (const id in cluster.workers) {
+          cluster.workers[id]?.kill();
+        }
+      }
     } catch (e: any) {
       console.error('[servix] shutdown cleanup failed:', e?.message);
     }
     const forceExit = setTimeout(() => process.exit(0), 10_000);
     forceExit.unref?.();
+    if (!shouldListen) {
+      // Primary in cluster mode does not listen; nothing to close.
+      process.exit(0);
+      return;
+    }
     let pending = 2;
     const done = () => {
       if (--pending <= 0) process.exit(0);
@@ -263,4 +335,35 @@ function main() {
   process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
-main();
+// --- cluster orchestration ---------------------------------------------------
+// Fork N worker processes (one per CPU core by default) so Servix uses all
+// cores and handles far more concurrent requests, like nginx's worker model.
+// Workers share the listening socket via Node's cluster module; the primary
+// owns the stateful singletons and aggregates the request log + SSE broadcast.
+const workers = workerCount();
+let primaryShuttingDown = false;
+
+if (workers > 1 && cluster.isPrimary) {
+  console.log(`[servix] primary ${process.pid} — forking ${workers} workers`);
+  for (let i = 0; i < workers; i++) cluster.fork();
+
+  cluster.on('exit', (worker, code, signal) => {
+    if (primaryShuttingDown) return;
+    const why = signal ? `signal ${signal}` : `code ${code}`;
+    console.warn(`[servix] worker ${worker.process.pid} died (${why}) — restarting`);
+    cluster.fork();
+  });
+
+  process.on('SIGTERM', () => { primaryShuttingDown = true; });
+  process.on('SIGINT', () => { primaryShuttingDown = true; });
+
+  // The primary also runs main() to own the shared state (log store, deploy
+  // supervisor, SSE fan-out); it does not bind the listening socket.
+  main();
+} else if (cluster.isPrimary) {
+  // Single-process mode (SERVIX_WORKERS=1): no forking.
+  main();
+} else {
+  // Worker process.
+  main();
+}

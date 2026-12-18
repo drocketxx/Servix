@@ -227,6 +227,7 @@ never touches DNS or nameservers.
 |---|---|---|
 | `SERVIX_PORT` | `80` | Proxy/HTTP listen port |
 | `SERVIX_HTTPS_PORT` | `443` | HTTPS listen port |
+| `SERVIX_WORKERS` | `auto` | Number of worker processes (`auto` = one per CPU core, `1` = single-process) |
 | `SERVIX_HTTP2` | (off) | Set `1` to enable HTTP/2 |
 | `SERVIX_JWT_SECRET` | auto | JWT signing secret (**required in production**) |
 | `SERVIX_MASTER_KEY` | auto | AES-256 key for secret encryption, 64 hex chars (**required in production**) |
