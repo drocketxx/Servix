@@ -5,7 +5,6 @@ import { Icon } from '@iconify/vue'
 import { getConfig, saveConfig, getToken, isAuthenticated, provisionDomain, deprovisionDomain, connectCloudflare, getCloudflareZoneStatus, getSslCertStatus, subscribeStatusStream, retryIssuance, listGithubAccounts, connectGithub, disconnectGithub, listApplications, getDeployStatus, generateWebhookSecret as generateWebhookSecretApi, getWebhookAddresses, listApiKeys, createApiKey, revokeApiKey, listAudit, exportConfig, importConfig, testPorkbunKeys, listPorkbunDomains, SECRET_MASK, type CloudflareProfile, type CloudflareZoneSsl, type CloudflareZoneStatus, type SslCertStatus, type WebhookAddresses, type ApiKeyInfo, type ApiKeyScope, type AuditEntry, type PorkbunDomain, type PorkbunDnsResult } from '../api'
 import { useI18n } from 'vue-i18n'
 import { setLocale, type Locale } from '../i18n'
-import TopologyGraph from '../components/TopologyGraph.vue'
 import Sidebar from '../components/Sidebar.vue'
 import FolderPicker from '../components/FolderPicker.vue'
 import PortPicker from '../components/PortPicker.vue'
@@ -2796,8 +2795,6 @@ watch(activeTab, (tab) => {
           </div>
         </div>
         <div v-if="activeTab === 'domains'" class="space-y-4">
-          <TopologyGraph v-if="config.servers && config.servers.length > 0" :config="config" />
-
           <div class="flex flex-wrap items-center justify-between gap-2">
             <h2 class="text-lg font-semibold text-white">Servers / Domains</h2>
             <div class="flex flex-wrap items-center gap-2">

@@ -6,7 +6,7 @@ import { useI18n } from 'vue-i18n'
 import { logout as apiLogout } from '../api'
 
 defineProps<{
-  active: 'domains' | 'general' | 'dashboard' | 'application' | 'deploy' | 'system'
+  active: 'domains' | 'general' | 'dashboard' | 'application' | 'deploy' | 'system' | 'topology'
 }>()
 
 const mobileOpen = ref(false)
@@ -89,6 +89,16 @@ async function logout() {
       </RouterLink>
 
       <p class="px-3 pb-1 pt-4 text-xs font-semibold uppercase tracking-wider text-white/50">{{ t('nav.monitoring') }}</p>
+
+      <RouterLink
+        to="/topology"
+        @click="mobileOpen = false"
+        class="flex w-full items-center gap-3 rounded-lg border-l-2 border-transparent px-3 py-2 text-sm font-medium transition"
+        :class="active === 'topology' ? 'nav-item-active' : 'text-white/60 hover:bg-white/5 hover:text-white'"
+      >
+        <Icon icon="mdi:graph-outline" class="h-5 w-5 shrink-0" />
+        Network Topology
+      </RouterLink>
 
       <RouterLink
         to="/dashboard"

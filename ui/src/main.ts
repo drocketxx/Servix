@@ -12,6 +12,7 @@ import DeployView from './views/DeployView.vue'
 import DeployDetailView from './views/DeployDetailView.vue'
 import DashboardView from './views/DashboardView.vue'
 import SystemView from './views/SystemView.vue'
+import TopologyView from './views/TopologyView.vue'
 import __TopoPreview from './views/__TopoPreview.vue'
 import { initTheme } from './theme'
 import { i18n } from './i18n'
@@ -139,6 +140,7 @@ const router = createRouter({
     { path: '/application', component: ApplicationView },
     { path: '/deploy', component: DeployView },
     { path: '/deploy/:id', component: DeployDetailView },
+    { path: '/topology', component: TopologyView },
     { path: '/topo-preview', component: __TopoPreview },
   ],
 })
