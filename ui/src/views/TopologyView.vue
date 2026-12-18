@@ -47,13 +47,15 @@ onUnmounted(() => {
     <Sidebar active="topology" />
 
     <div class="flex min-w-0 flex-1 flex-col">
-      <header class="flex h-16 shrink-0 items-center justify-between border-b border-border px-6">
-        <h1 class="text-lg font-semibold text-white">Network Topology</h1>
-        <div class="flex items-center gap-2">
+      <header class="flex h-16 shrink-0 items-center justify-between border-b border-border bg-bg/95 px-4 backdrop-blur-sm sm:px-6">
+        <div class="min-w-0">
+          <h1 class="text-xl font-bold leading-tight text-white sm:text-2xl">Network Topology</h1>
+          <p class="truncate text-xs leading-tight text-muted sm:text-sm">Domain to upstream routing map</p>
+        </div>
+        <div class="flex shrink-0 items-center gap-2">
           <button
             @click="refresh"
-            class="flex items-center gap-2 rounded-lg border border-border px-3 py-1.5 text-sm text-white/70 transition hover:border-cyan hover:text-cyan"
-            title="Refresh the topology"
+            class="flex items-center gap-1.5 rounded-lg bg-cyan px-3 py-1.5 text-sm font-semibold text-navy transition hover:bg-cyan-400 focus:outline-none focus:ring-2 focus:ring-cyan/40 sm:px-4 sm:py-2"
           >
             <Icon icon="mdi:refresh" class="h-4 w-4" />
             Refresh
@@ -61,24 +63,20 @@ onUnmounted(() => {
         </div>
       </header>
 
-      <main class="min-w-0 flex-1 overflow-y-auto p-6">
-        <div v-if="loading" class="flex items-center justify-center py-20 text-muted">
-          <Icon icon="mdi:loading" class="mr-2 h-5 w-5 animate-spin" />
-          Loading topology…
-        </div>
+      <div class="flex-1 overflow-y-auto">
+        <main class="mx-auto w-full max-w-[1600px] space-y-4 p-4 sm:p-6">
+          <div v-if="loading" class="flex items-center justify-center py-20 text-muted">
+            <Icon icon="mdi:loading" class="mr-2 h-5 w-5 animate-spin" />
+            Loading topology…
+          </div>
 
-        <div v-else-if="loadError" class="rounded-lg border border-red-400/30 bg-red-500/10 p-4 text-sm text-red-300">
-          {{ loadError }}
-        </div>
+          <div v-else-if="loadError" class="rounded-lg border border-red-400/30 bg-red-500/10 p-4 text-sm text-red-300">
+            {{ loadError }}
+          </div>
 
-        <div v-else-if="config.servers && config.servers.length > 0" class="mx-auto max-w-5xl">
-          <TopologyGraph :config="config" />
-        </div>
-
-        <div v-else class="mx-auto max-w-5xl">
-          <TopologyGraph :config="{ servers: [] }" />
-        </div>
-      </main>
+          <TopologyGraph v-else :config="config" />
+        </main>
+      </div>
     </div>
   </div>
 </template>
