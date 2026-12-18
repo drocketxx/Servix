@@ -470,7 +470,7 @@ function appProxyUrl(app: any): string | null {
 
 // The modal is opened from a specific entry point, so its kind is fixed for the
 // whole session: each button decides what is being created (or edited).
-type DomainModalKind = 'root' | 'sub' | 'wildcard' | 'edit'
+type DomainModalKind = 'root' | 'sub' | 'edit'
 
 const domainModal = reactive<{
   open: boolean
@@ -492,8 +492,8 @@ const domainModal = reactive<{
   pendingSubdomains: [],
 })
 
-// --- Domain name builder (root / subdomain / wildcard) ---
-type DomainMode = 'root' | 'sub' | 'wildcard'
+// --- Domain name builder (root / subdomain) ---
+type DomainMode = 'root' | 'sub'
 
 const domainInput = reactive<{ mode: DomainMode; root: string; sub: string }>({
   mode: 'root', root: '', sub: '',
@@ -512,18 +512,16 @@ const domainPreview = computed<string>(() => {
   const sub = domainInput.sub.trim().toLowerCase()
   if (domainModal.kind === 'sub') return sub ? `${sub}.${domainModal.parentRoot}` : ''
   const root = domainInput.root.trim().toLowerCase()
-  if (domainModal.kind === 'wildcard') return root ? `*.${root}` : ''
   return root
 })
 
 const domainModalTitle = computed<string>(() => {
   if (domainModal.kind === 'edit') return domainInput.mode === 'root' ? 'Edit Root Domain' : 'Edit Domain'
   if (domainModal.kind === 'sub') return 'Add Subdomain'
-  if (domainModal.kind === 'wildcard') return 'Add Wildcard Domain'
   return 'Add Root Domain'
 })
 
-// True only when editing a *root* domain (not a subdomain/wildcard edit, not any add flow).
+// True only when editing a *root* domain (not a subdomain edit, not any add flow).
 const isEditRootDomain = computed<boolean>(
   () => domainModal.kind === 'edit' && domainInput.mode === 'root',
 )
@@ -551,14 +549,12 @@ const domainModalDescription = computed<string>(() => {
   if (domainModal.kind === 'sub') {
     return `Serve traffic for a subdomain under ${domainModal.parentRoot}`
   }
-  if (domainModal.kind === 'wildcard') return 'Serve every subdomain of a root domain'
   if (domainModal.kind === 'edit') return 'Update how this domain is served'
   return 'Serve traffic for a root domain like example.com'
 })
 
 const domainModalIcon = computed<string>(() => {
   if (domainModal.kind === 'sub') return 'mdi:subdirectory-arrow-right'
-  if (domainModal.kind === 'wildcard') return 'mdi:asterisk'
   if (domainModal.kind === 'edit') return 'mdi:pencil-outline'
   return 'mdi:earth'
 })
@@ -567,7 +563,6 @@ const domainSubmitLabel = computed<string>(() => {
   if (domainModal.saving) return 'Provisioning…'
   if (domainModal.kind === 'edit') return 'Save Changes'
   if (domainModal.kind === 'sub') return 'Add Subdomain'
-  if (domainModal.kind === 'wildcard') return 'Add Wildcard'
   return 'Add Domain'
 })
 
@@ -795,7 +790,6 @@ const domainRootWarning = computed<string>(() => {
 function parseServerName(name: string): { mode: DomainMode; root: string; sub: string } {
   const value = String(name ?? '').trim().toLowerCase()
   if (!value) return { mode: 'root', root: '', sub: '' }
-  if (value.startsWith('*.')) return { mode: 'wildcard', root: value.slice(2), sub: '' }
   const labels = value.split('.').filter(Boolean)
   // More than 2 labels -> treat the first label as a subdomain (www included)
   if (labels.length > 2) return { mode: 'sub', root: labels.slice(1).join('.'), sub: labels[0] }
@@ -817,9 +811,7 @@ function validateDomainInput(): string {
     return 'Enter a valid root domain like example.com'
   }
   if (root.includes('*')) {
-    return domainModal.kind === 'wildcard'
-      ? 'Enter the root domain only — the *. prefix is added automatically.'
-      : 'Do not include * in the root domain.'
+    return 'Do not include * in the root domain.'
   }
   if (!ROOT_DOMAIN_RE.test(root)) {
     return 'Enter a valid root domain like example.com (letters, numbers, hyphens, at least 2 parts).'
@@ -830,7 +822,7 @@ function validateDomainInput(): string {
       return `Enter a subdomain like api (the full name will be api.${root}).`
     }
     if (sub.includes('*')) {
-      return 'Subdomain cannot contain * — use Add Wildcard to cover every subdomain.'
+      return 'Subdomain cannot contain *.'
     }
     const labels = sub.split('.')
     if (labels.some((label) => !LABEL_RE.test(label))) {
@@ -845,11 +837,9 @@ function composeServerName(): string {
   const root = domainInput.root.trim().toLowerCase()
   const sub = domainInput.sub.trim().toLowerCase()
   if (domainModal.kind === 'sub') return `${sub}.${domainModal.parentRoot}`
-  if (domainModal.kind === 'wildcard') return `*.${root}`
   if (domainModal.kind === 'root') return root
   // edit: follow the parsed mode of the existing server_name
   if (domainInput.mode === 'sub') return `${sub}.${root}`
-  if (domainInput.mode === 'wildcard') return `*.${root}`
   return root
 }
 
@@ -1222,18 +1212,7 @@ function openAddDomain() {
   domainModal.open = true
 }
 
-function openAddWildcard() {
-  domainModal.server = newServer()
-  domainModal.editing = null
-  domainModal.kind = 'wildcard'
-  domainModal.parentRoot = ''
-  domainModal.error = ''
-  domainModal.pendingSubdomains = []
-  loadDomainInput('')
-  domainModal.open = true
-}
-
-// --- Domain tree (root -> subdomains / wildcards) ---
+// --- Domain tree (root -> subdomains) ---
 // Mirrors the server-side getRootDomain() so grouping matches Cloudflare zone resolution.
 const MULTI_LEVEL_SUFFIXES = new Set([
   'co.uk', 'org.uk', 'me.uk', 'ac.uk', 'gov.uk', 'ltd.uk', 'plc.uk', 'net.uk',
@@ -1264,7 +1243,6 @@ interface DomainTreeNode {
   root: string
   rootServer: { server: any; index: number } | null
   children: { server: any; index: number; label: string }[]
-  wildcards: { server: any; index: number }[]
 }
 
 const domainSearch = ref('')
@@ -1277,14 +1255,13 @@ const domainTree = computed<DomainTreeNode[]>(() => {
 
   servers.forEach((server, index) => {
     const raw = String(server?.server_name ?? '').trim().toLowerCase()
-    const isWildcard = raw.startsWith('*.')
     const host = normalizeHost(raw)
     if (!host) {
       // Unnamed entry: keep it reachable so it can still be edited or removed
       const key = ''
       let unnamed = groups.get(key)
       if (!unnamed) {
-        unnamed = { root: key, rootServer: null, children: [], wildcards: [] }
+        unnamed = { root: key, rootServer: null, children: [] }
         groups.set(key, unnamed)
       }
       unnamed.children.push({ server, index, label: 'Unnamed domain' })
@@ -1296,13 +1273,11 @@ const domainTree = computed<DomainTreeNode[]>(() => {
     const key = root || host
     let group = groups.get(key)
     if (!group) {
-      group = { root: key, rootServer: null, children: [], wildcards: [] }
+      group = { root: key, rootServer: null, children: [] }
       groups.set(key, group)
     }
 
-    if (isWildcard) {
-      group.wildcards.push({ server, index })
-    } else if (host === key) {
+    if (host === key) {
       group.rootServer = { server, index }
     } else {
       group.children.push({ server, index, label: host.slice(0, host.length - key.length - 1) })
@@ -1321,7 +1296,6 @@ const domainTree = computed<DomainTreeNode[]>(() => {
     const indexes = [
       group.rootServer?.index,
       ...group.children.map((c) => c.index),
-      ...group.wildcards.map((w) => w.index),
     ].filter((i): i is number => typeof i === 'number')
     return indexes.length ? Math.max(...indexes) : -1
   }
@@ -1331,33 +1305,32 @@ const domainTree = computed<DomainTreeNode[]>(() => {
     return byNewest !== 0 ? byNewest : a.root.localeCompare(b.root)
   })
 
-  // Filter by the search box: keep a group when the root, a subdomain or a
-  // wildcard matches (subdomains/wildcards are pruned individually so only the
-  // matching entries are shown).
+  // Filter by the search box: keep a group when the root or a subdomain
+  // matches (subdomains are pruned individually so only the matching entries
+  // are shown).
   if (!q) return sorted
   const matches = (name: string | undefined) => String(name ?? '').toLowerCase().includes(q)
   return sorted
     .map((g) => {
-      const rootHit = matches(g.rootServer?.server?.server_name) || matches(g.root) || g.children.some((c) => matches(c.server.server_name)) || g.wildcards.some((w) => matches(w.server.server_name))
+      const rootHit = matches(g.rootServer?.server?.server_name) || matches(g.root) || g.children.some((c) => matches(c.server.server_name))
       if (!rootHit) return null
       return {
         ...g,
         children: g.children.filter((c) => matches(c.server.server_name)),
-        wildcards: g.wildcards.filter((w) => matches(w.server.server_name)),
       }
     })
     .filter((g): g is DomainTreeNode => g !== null)
 })
 
 function groupSubdomainCount(group: DomainTreeNode): number {
-  return group.children.length + group.wildcards.length
+  return group.children.length
 }
 
-// Flat list of every server (root + subdomain + wildcard) for the table view.
+// Flat list of every server (root + subdomain) for the table view.
 interface DomainRow {
   server: any
   index: number
-  kind: 'root' | 'subdomain' | 'wildcard'
+  kind: 'root' | 'subdomain'
   label: string
 }
 const domainRows = computed<DomainRow[]>(() => {
@@ -1368,9 +1341,6 @@ const domainRows = computed<DomainRow[]>(() => {
     }
     for (const child of group.children) {
       rows.push({ server: child.server, index: child.index, kind: 'subdomain', label: child.server.server_name || child.label })
-    }
-    for (const wild of group.wildcards) {
-      rows.push({ server: wild.server, index: wild.index, kind: 'wildcard', label: wild.server.server_name || 'Wildcard' })
     }
   }
   return rows
@@ -1409,7 +1379,7 @@ function openAddSubdomainForRoot(root: string, parent: any | null) {
 
 function openAddSubdomain(server: any) {
   // Nest under the domain this card represents: a subdomain added to `test.example.com`
-  // becomes `<new>.test.example.com`, not `<new>.example.com`. Wildcards map to their base.
+  // becomes `<new>.test.example.com`, not `<new>.example.com`.
   const parent = normalizeHost(server?.server_name ?? '')
 
   const next = newServer()
@@ -2831,10 +2801,6 @@ watch(activeTab, (tab) => {
                   class="w-44 rounded-lg border border-border bg-input py-1.5 pl-8 pr-3 text-sm text-white placeholder-white/40 focus:border-cyan focus:outline-none focus:ring-2 focus:ring-cyan/20"
                 />
               </div>
-              <button @click="openAddWildcard" class="flex items-center gap-2 rounded-lg border border-border px-3 py-1.5 font-semibold text-white/70 transition hover:border-cyan hover:text-cyan" title="Add a wildcard domain like *.example.com">
-                <Icon icon="mdi:asterisk" class="h-4 w-4" />
-                Add Wildcard
-              </button>
               <button @click="openAddDomain" class="flex items-center gap-2 rounded-lg bg-cyan px-3 py-1.5 font-semibold text-navy transition hover:bg-cyan-400" title="Add a root domain">
                 <Icon icon="mdi:plus" class="h-4 w-4" />
                 Add Domain
@@ -2913,10 +2879,10 @@ watch(activeTab, (tab) => {
                     <td class="px-4 py-3">
                       <span
                         class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
-                        :class="row.kind === 'root' ? 'bg-cyan-500/10 text-cyan' : row.kind === 'wildcard' ? 'bg-violet-500/10 text-violet-400' : 'bg-white/5 text-muted'"
+                        :class="row.kind === 'root' ? 'bg-cyan-500/10 text-cyan' : 'bg-white/5 text-muted'"
                       >
-                        <Icon :icon="row.kind === 'root' ? 'mdi:earth' : row.kind === 'wildcard' ? 'mdi:asterisk' : 'mdi:subdirectory-arrow-right'" class="h-3 w-3" />
-                        {{ row.kind === 'root' ? 'Root' : row.kind === 'wildcard' ? 'Wildcard' : 'Subdomain' }}
+                        <Icon :icon="row.kind === 'root' ? 'mdi:earth' : 'mdi:subdirectory-arrow-right'" class="h-3 w-3" />
+                        {{ row.kind === 'root' ? 'Root' : 'Subdomain' }}
                       </span>
                     </td>
                     <td class="px-4 py-3 tabular-nums text-muted">{{ row.server.listen }}</td>
@@ -2945,7 +2911,7 @@ watch(activeTab, (tab) => {
             </div>
           </div>
 
-          <!-- Domain tree: root -> subdomains / wildcards (card view) -->
+          <!-- Domain tree: root -> subdomains (card view) -->
           <template v-if="domainViewMode === 'cards'">
           <div
             v-for="group in domainTree"
@@ -3166,9 +3132,9 @@ watch(activeTab, (tab) => {
               </p>
             </div>
 
-            <!-- Subdomains + wildcards -->
+            <!-- Subdomains -->
             <div
-              v-if="!collapsedGroups[group.root] && (group.children.length > 0 || group.wildcards.length > 0)"
+              v-if="!collapsedGroups[group.root] && group.children.length > 0"
               class="ml-2 space-y-2 border-l-2 border-cyan/30 pl-3 sm:ml-4 sm:pl-4"
             >
               <!-- Subdomain cards -->
@@ -3338,168 +3304,6 @@ watch(activeTab, (tab) => {
                   {{ certStatus[cleanDomain(child.server)]?.data?.issuance?.error ?? '' }}
                 </p>
               </div>
-
-              <!-- Wildcard cards -->
-              <div
-                v-for="wild in group.wildcards"
-                :key="wild.index"
-                class="group rounded-xl border border-border bg-card p-3 transition hover:border-border-light sm:p-4"
-              >
-                <div class="flex flex-wrap items-start justify-between gap-3">
-                  <div class="flex min-w-0 items-center gap-3">
-                    <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-violet-400/20 bg-violet-500/10 text-violet-400">
-                      <Icon icon="mdi:asterisk" class="h-4 w-4" />
-                    </div>
-                    <div class="min-w-0">
-                      <div class="flex flex-wrap items-center gap-2">
-                        <a
-                          :href="domainUrl(wild.server.server_name)"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          class="inline-flex items-center gap-1 break-all font-semibold text-white transition hover:text-cyan hover:underline"
-                          :title="`Open ${wild.server.server_name} in a new tab`"
-                        >
-                          {{ wild.server.server_name }}
-                          <Icon icon="mdi:open-in-new" class="h-3.5 w-3.5 shrink-0 text-muted" />
-                        </a>
-                        <span class="inline-flex items-center gap-1 rounded-full bg-violet-500/10 px-2 py-0.5 text-[11px] font-medium text-violet-400">
-                          <Icon icon="mdi:asterisk" class="h-3 w-3" />
-                          Wildcard
-                        </span>
-                      </div>
-                      <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
-                        <span class="text-muted">port {{ wild.server.listen }}</span>
-                        <span class="select-none text-border-light" aria-hidden="true">·</span>
-                        <span class="flex items-center gap-1 text-muted">
-                          <Icon :icon="serverTypeIcon(wild.server)" class="h-3.5 w-3.5" />
-                          {{ serverTypeLabel(wild.server) }}
-                        </span>
-                        <span class="select-none text-border-light" aria-hidden="true">·</span>
-                        <span :class="sslBadgeColor(wild.server.ssl_mode)" class="font-medium">{{ sslBadgeLabel(wild.server.ssl_mode) }}</span>
-                      </div>
-                    </div>
-                  </div>
-                  <div class="flex flex-wrap items-center justify-end gap-1.5">
-                    <button @click="openEditDomain(wild.index)" class="flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-xs text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan">
-                      <Icon icon="mdi:pencil-outline" class="h-3.5 w-3.5" />
-                      Edit
-                    </button>
-                    <button @click="removeServer(wild.index)" class="flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-xs text-muted transition hover:border-red-400/50 hover:bg-red-500/10 hover:text-red-400">
-                      <Icon icon="mdi:trash-can-outline" class="h-3.5 w-3.5" />
-                      Remove
-                    </button>
-                  </div>
-                </div>
-
-                <!-- Cloudflare zone status -->
-                <div v-if="wild.server.cloudflare?.enabled" class="mt-3 flex flex-wrap items-center gap-2 border-t border-border/60 pt-3 text-xs">
-                  <span class="flex items-center gap-1 font-medium text-orange-400">
-                    <Icon icon="mdi:cloud-outline" class="h-3.5 w-3.5" />
-                    Cloudflare
-                  </span>
-
-                  <template v-if="zoneStatus[cleanDomain(wild.server)]?.loading">
-                    <span class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
-                      <Icon icon="mdi:loading" class="h-3 w-3 animate-spin" />
-                      Checking zone…
-                    </span>
-                  </template>
-
-                  <template v-else-if="zoneStatus[cleanDomain(wild.server)]?.error">
-                    <span class="inline-flex items-center gap-1 rounded-full bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-400" :title="zoneStatus[cleanDomain(wild.server)].error ?? ''">
-                      <Icon icon="mdi:alert-circle" class="h-3 w-3" />
-                      {{ zoneStatus[cleanDomain(wild.server)].error }}
-                    </span>
-                  </template>
-
-                  <template v-else-if="zoneBadge(cleanDomain(wild.server))">
-                    <span :class="zoneBadge(cleanDomain(wild.server))!.cls" class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium">
-                      <Icon :icon="zoneBadge(cleanDomain(wild.server))!.icon" class="h-3 w-3" />
-                      {{ zoneBadge(cleanDomain(wild.server))!.label }}
-                    </span>
-                    <span v-if="zoneStatus[cleanDomain(wild.server)]?.data?.zone?.paused" class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
-                      <Icon icon="mdi:pause-circle-outline" class="h-3 w-3" />
-                      Paused
-                    </span>
-                    <span v-if="zoneStatus[cleanDomain(wild.server)]?.data?.zone?.ssl_mode" class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
-                      <Icon icon="mdi:shield-lock-outline" class="h-3 w-3" />
-                      SSL: {{ zoneStatus[cleanDomain(wild.server)]?.data?.zone?.ssl_mode }}
-                    </span>
-                    <span
-                      v-if="sslCertBadge(cleanDomain(wild.server))"
-                      :class="sslCertBadge(cleanDomain(wild.server))!.cls"
-                      class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
-                      :title="sslCertBadge(cleanDomain(wild.server))!.title"
-                    >
-                      <Icon :icon="sslCertBadge(cleanDomain(wild.server))!.icon" class="h-3 w-3" :class="{ 'animate-spin': sslCertBadge(cleanDomain(wild.server))!.spin }" />
-                      {{ sslCertBadge(cleanDomain(wild.server))!.label }}
-                    </span>
-                  </template>
-
-                  <button
-                    @click="refreshZoneStatus(wild.server)"
-                    :disabled="zoneStatus[cleanDomain(wild.server)]?.loading"
-                    class="ml-auto inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-[11px] font-medium text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan disabled:cursor-not-allowed disabled:opacity-50"
-                    :title="zoneStatus[cleanDomain(wild.server)]?.error ? 'Retry' : 'Refresh zone status'"
-                    aria-label="Refresh Cloudflare zone status"
-                  >
-                    <Icon icon="mdi:refresh" class="h-3 w-3" :class="{ 'animate-spin': zoneStatus[cleanDomain(wild.server)]?.loading }" />
-                    {{ zoneStatus[cleanDomain(wild.server)]?.error ? 'Retry' : 'Refresh' }}
-                  </button>
-                </div>
-
-                <!-- Let's Encrypt certificate status -->
-                <div v-if="wild.server.ssl_mode === 'letsencrypt'" class="mt-3 flex flex-wrap items-center gap-2 border-t border-border/60 pt-3 text-xs">
-                  <span class="flex items-center gap-1 font-medium text-cyan">
-                    <Icon icon="mdi:shield-check" class="h-3.5 w-3.5" />
-                    Let's Encrypt
-                  </span>
-                  <template v-if="certStatus[cleanDomain(wild.server)]?.loading">
-                    <span class="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-muted">
-                      <Icon icon="mdi:loading" class="h-3 w-3 animate-spin" />
-                      Checking certificate…
-                    </span>
-                  </template>
-                  <template v-else-if="certStatus[cleanDomain(wild.server)]?.error">
-                    <span class="inline-flex items-center gap-1 rounded-full bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-400" :title="certStatus[cleanDomain(wild.server)].error ?? ''">
-                      <Icon icon="mdi:alert-circle" class="h-3 w-3" />
-                      {{ certStatus[cleanDomain(wild.server)].error }}
-                    </span>
-                  </template>
-                  <template v-else-if="certBadge(cleanDomain(wild.server))">
-                    <span :class="certBadge(cleanDomain(wild.server))!.cls" class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium" :title="certBadge(cleanDomain(wild.server))!.title">
-                      <Icon :icon="certBadge(cleanDomain(wild.server))!.icon" class="h-3 w-3" :class="{ 'animate-spin': certBadge(cleanDomain(wild.server))!.spin }" />
-                      {{ certBadge(cleanDomain(wild.server))!.label }}
-                    </span>
-                    <span v-if="certExpiryInfo(cleanDomain(wild.server))" :class="certExpiryInfo(cleanDomain(wild.server))!.cls" class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium">
-                      <Icon icon="mdi:clock-outline" class="h-3 w-3" />
-                      {{ certExpiryInfo(cleanDomain(wild.server))!.label }}
-                    </span>
-                  </template>
-                  <button
-                    v-if="certStatus[cleanDomain(wild.server)]?.data?.issuance?.phase === 'error'"
-                    @click="retryCert(wild.server)"
-                    class="inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-[11px] font-medium text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan"
-                    title="Retry the certificate request"
-                  >
-                    <Icon icon="mdi:refresh" class="h-3 w-3" />
-                    Retry
-                  </button>
-                  <button
-                    @click="refreshCertStatus(wild.server)"
-                    :disabled="certStatus[cleanDomain(wild.server)]?.loading"
-                    class="ml-auto inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-[11px] font-medium text-muted transition hover:border-cyan/50 hover:bg-cyan/10 hover:text-cyan disabled:cursor-not-allowed disabled:opacity-50"
-                    :title="certStatus[cleanDomain(wild.server)]?.error ? 'Retry' : 'Refresh certificate status'"
-                    aria-label="Refresh Let's Encrypt certificate status"
-                  >
-                    <Icon icon="mdi:refresh" class="h-3 w-3" :class="{ 'animate-spin': certStatus[cleanDomain(wild.server)]?.loading }" />
-                    {{ certStatus[cleanDomain(wild.server)]?.error ? 'Retry' : 'Refresh' }}
-                  </button>
-                </div>
-                <p v-if="certStatus[cleanDomain(wild.server)]?.data?.issuance?.phase === 'error'" class="mt-2 text-xs text-red-400">
-                  {{ certStatus[cleanDomain(wild.server)]?.data?.issuance?.error ?? '' }}
-                </p>
-              </div>
             </div>
           </div>
           </template>
@@ -3622,8 +3426,7 @@ watch(activeTab, (tab) => {
         <div class="flex items-start justify-between gap-3 border-b border-border px-6 py-4">
           <div class="flex min-w-0 items-start gap-3">
             <div
-              class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-cyan/20 bg-cyan/10"
-              :class="domainModal.kind === 'wildcard' ? 'border-violet-400/20 bg-violet-500/10 text-violet-400' : 'text-cyan'"
+              class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-cyan/20 bg-cyan/10 text-cyan"
             >
               <Icon :icon="domainModalIcon" class="h-5 w-5" />
             </div>
@@ -3702,23 +3505,6 @@ watch(activeTab, (tab) => {
                   <template v-else>Type a domain, or connect Porkbun in General Settings to pick one from a list.</template>
                 </p>
                 <p v-else class="mt-1.5 text-xs leading-5 text-muted">Serves exactly one hostname.</p>
-              </template>
-
-              <!-- Wildcard -->
-              <template v-else-if="domainModal.kind === 'wildcard' || domainInput.mode === 'wildcard'">
-                <label class="mb-1.5 block text-xs font-medium text-muted">Root domain</label>
-                <div class="flex items-center rounded-lg border border-border bg-input transition focus-within:border-cyan focus-within:ring-2 focus-within:ring-cyan/40">
-                  <span class="shrink-0 select-none pl-3 font-mono text-sm text-violet-400">*.</span>
-                  <input
-                    v-model="domainInput.root"
-                    placeholder="example.com"
-                    autocomplete="off"
-                    spellcheck="false"
-                    class="w-full min-w-0 bg-transparent px-1 py-2 pr-3 text-sm text-white placeholder-white/50 focus:outline-none"
-                    aria-label="Root domain to cover"
-                  />
-                </div>
-                <p class="mt-1.5 text-xs leading-5 text-muted">Matches every subdomain — not the root itself.</p>
               </template>
 
               <!-- Editing a subdomain: parent is read-only, the label stays editable -->
@@ -3807,7 +3593,7 @@ watch(activeTab, (tab) => {
         </div>
 
         <!-- Presets: apply a saved template — Edit Root Domain and Add flows -->
-        <div v-if="isEditRootDomain || domainModal.kind === 'root' || domainModal.kind === 'wildcard'" class="rounded-xl border border-border bg-input/60 p-3">
+        <div v-if="isEditRootDomain || domainModal.kind === 'root'" class="rounded-xl border border-border bg-input/60 p-3">
           <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
             <p class="flex items-center gap-1.5 text-xs font-semibold text-white">
               <Icon icon="mdi:bookmark-outline" class="h-3.5 w-3.5 text-cyan" />
