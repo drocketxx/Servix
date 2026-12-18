@@ -2,7 +2,7 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { Icon } from '@iconify/vue'
-import { getSystemInfo, getToken, type SystemInfo } from '../api'
+import { getSystemInfo, getToken, isAuthenticated, type SystemInfo } from '../api'
 import Sidebar from '../components/Sidebar.vue'
 import DockerMissingBanner from '../components/DockerMissingBanner.vue'
 
@@ -57,8 +57,8 @@ function setInterval_(ms: number) {
   startTimer()
 }
 
-onMounted(() => {
-  if (!getToken()) {
+onMounted(async () => {
+  if (!getToken() && !(await isAuthenticated())) {
     router.push('/login')
     return
   }

@@ -3,7 +3,7 @@ import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Icon } from '@iconify/vue'
 import {
-  getToken, listApplications, getDeployStatus, deployApplication, destroyApplication,
+  getToken, isAuthenticated, listApplications, getDeployStatus, deployApplication, destroyApplication,
   getAppContainers, removeAppContainer, restartAppContainer, setAppHealing,
   subscribeStatusStream, formatUptime, type AppDeploymentState, type Application, type ContainerState,
 } from '../api'
@@ -223,8 +223,8 @@ function stepMeta(status: string): { icon: string; cls: string; spin: boolean } 
   }
 }
 
-onMounted(() => {
-  if (!getToken()) { router.push('/login'); return }
+onMounted(async () => {
+  if (!getToken() && !(await isAuthenticated())) { router.push('/login'); return }
   load()
   clockTimer = setInterval(() => { now.value = Date.now() }, 1000)
   unsubscribe = subscribeStatusStream((event) => {

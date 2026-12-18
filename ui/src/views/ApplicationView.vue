@@ -7,7 +7,7 @@ import {
   listGithubAccounts, listGithubRepos, listGithubBranches, listGithubDockerfiles, readGithubFile,
   testBuildApplication, listDockerPresets, subscribeStatusStream,
   listWebhookRepos, enableRepoAutoDeploy, disableRepoAutoDeploy,
-  getToken, type Application, type ApplicationEnv, type DockerPreset, type WebhookRepoState,
+  getToken, isAuthenticated, type Application, type ApplicationEnv, type DockerPreset, type WebhookRepoState,
 } from '../api'
 import Sidebar from '../components/Sidebar.vue'
 import DockerMissingBanner from '../components/DockerMissingBanner.vue'
@@ -656,8 +656,8 @@ function ansiToHtml(text: string): string {
 
 const buildLogHtml = computed(() => ansiToHtml(buildModal.log))
 
-onMounted(() => {
-  if (!getToken()) { router.push('/login'); return }
+onMounted(async () => {
+  if (!getToken() && !(await isAuthenticated())) { router.push('/login'); return }
   load()
   // Subscribe to realtime build logs
   buildLogUnsubscribe = subscribeStatusStream((event) => {

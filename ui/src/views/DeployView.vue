@@ -3,7 +3,7 @@ import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { Icon } from '@iconify/vue'
 import {
-  getToken, listApplications, getDeployStatus, deployApplication, destroyApplication,
+  getToken, isAuthenticated, listApplications, getDeployStatus, deployApplication, destroyApplication,
   subscribeStatusStream, type AppDeploymentState, type DeployStep,
 } from '../api'
 import Sidebar from '../components/Sidebar.vue'
@@ -123,8 +123,8 @@ function failedStep(state: AppDeploymentState): DeployStep | undefined {
   return state.steps?.find((s) => s.status === 'error')
 }
 
-onMounted(() => {
-  if (!getToken()) { router.push('/login'); return }
+onMounted(async () => {
+  if (!getToken() && !(await isAuthenticated())) { router.push('/login'); return }
   load()
   unsubscribe = subscribeStatusStream((event) => {
     if (event.type === 'deploy') void refreshStatus()

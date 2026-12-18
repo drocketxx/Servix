@@ -2,7 +2,7 @@
 import { ref, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { Icon } from '@iconify/vue'
-import { getConfig, getToken } from '../api'
+import { getConfig, getToken, isAuthenticated } from '../api'
 import TopologyGraph from '../components/TopologyGraph.vue'
 import Sidebar from '../components/Sidebar.vue'
 
@@ -27,8 +27,8 @@ async function refresh() {
   }
 }
 
-onMounted(() => {
-  if (!getToken()) {
+onMounted(async () => {
+  if (!getToken() && !(await isAuthenticated())) {
     router.push('/login')
     return
   }

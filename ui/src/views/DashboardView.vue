@@ -2,7 +2,7 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { Icon } from '@iconify/vue'
-import { getLogsPage, exportLogsCsv, getToken, getMetrics, subscribeStatusStream, type LogEntry, type MetricsResponse } from '../api'
+import { getLogsPage, exportLogsCsv, getToken, isAuthenticated, getMetrics, subscribeStatusStream, type LogEntry, type MetricsResponse } from '../api'
 import Sidebar from '../components/Sidebar.vue'
 
 const router = useRouter()
@@ -92,8 +92,8 @@ async function loadMetrics() {
   }
 }
 
-onMounted(() => {
-  if (!getToken()) {
+onMounted(async () => {
+  if (!getToken() && !(await isAuthenticated())) {
     router.push('/login')
     return
   }
