@@ -238,12 +238,33 @@ export interface RequestLogEntry {
   duration: number;
 }
 
+// Cache of pre-sorted locations per server config object. Using a WeakMap lets
+// the entries be garbage-collected when the config object is replaced (e.g. on
+// config reload), avoiding stale location lists.
+const locationCache = new WeakMap<ServerConfig, LocationConfig[]>();
+
+function sortedLocations(server: ServerConfig): LocationConfig[] {
+  let cached = locationCache.get(server);
+  if (!cached) {
+    cached = [...(server.locations ?? [])].sort((a, b) => b.path.length - a.path.length);
+    locationCache.set(server, cached);
+  }
+  return cached;
+}
+
 function findLocation(server: ServerConfig, path: string): LocationConfig | undefined {
-  // Longest prefix match
-  const matches = server.locations
-    .filter((l) => path === l.path || path.startsWith(l.path.endsWith('/') ? l.path : l.path + '/') || l.path === '/')
-    .sort((a, b) => b.path.length - a.path.length);
-  return matches[0];
+  // Longest prefix match. Locations are pre-sorted by path length (descending)
+  // once in the server cache, so this is a single scan with no per-request
+  // sort/allocation — the previous `.filter().sort()` allocated and sorted an
+  // array on every request.
+  const locations = sortedLocations(server);
+  for (const l of locations) {
+    if (path === l.path) return l;
+    if (l.path === '/') continue; // fallback, checked last
+    if (path.startsWith(l.path.endsWith('/') ? l.path : l.path + '/')) return l;
+  }
+  // Fallback: the "/" location (if any).
+  return locations.find((l) => l.path === '/');
 }
 
 async function serveStatic(
@@ -305,6 +326,21 @@ async function serveStatic(
 export function createServixServer(context: ServerContext) {
   const rateLimiters = new Map<string, RateLimiter>();
   const adaptiveLimiter = new AdaptiveRateLimiter();
+  // Cache one LoadBalancer per server so round-robin state (and failure
+  // tracking) persists across requests. Previously a new LoadBalancer was
+  // constructed on every request, which discarded the round-robin index and
+  // made it always pick the first upstream.
+  const balancers = new Map<string, LoadBalancer>();
+
+  const getBalancer = (serverConfig: ServerConfig): LoadBalancer | null => {
+    if (!serverConfig.upstream?.length) return null;
+    let balancer = balancers.get(serverConfig.server_name);
+    if (!balancer) {
+      balancer = new LoadBalancer(serverConfig.upstream);
+      balancers.set(serverConfig.server_name, balancer);
+    }
+    return balancer;
+  };
 
   const server = createServer(async (req, res) => {
     const start = Date.now();
@@ -425,8 +461,7 @@ export function createServixServer(context: ServerContext) {
     } else if (location.proxy_pass) {
       target = location.proxy_pass;
       if (location.proxy_pass === 'upstream' && serverConfig.upstream?.length) {
-        const balancer = new LoadBalancer(serverConfig.upstream);
-        target = balancer.getTarget();
+        target = getBalancer(serverConfig)?.getTarget() ?? '';
       }
     }
 
@@ -479,7 +514,7 @@ export function createServixServer(context: ServerContext) {
     } else if (location.proxy_pass) {
       target = location.proxy_pass;
       if (location.proxy_pass === 'upstream' && serverMatch.upstream?.length) {
-        target = new LoadBalancer(serverMatch.upstream).getTarget();
+        target = getBalancer(serverMatch)?.getTarget() ?? '';
       }
     }
     if (!target || target === 'upstream') {

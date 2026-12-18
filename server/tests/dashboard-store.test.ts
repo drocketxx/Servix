@@ -30,6 +30,7 @@ describe('RequestLogStore persistence', () => {
     const store = new RequestLogStore(24, dir);
     store.add(entry({ path: '/a', status: 200 }));
     store.add(entry({ path: '/b', status: 500 }));
+    store.flushSync();
 
     const file = join(dir, 'requests.jsonl');
     expect(existsSync(file)).toBe(true);
@@ -44,6 +45,7 @@ describe('RequestLogStore persistence', () => {
     const store = new RequestLogStore(24, dir);
     store.add(entry({ path: '/old', timestamp: Date.now() - 48 * 60 * 60 * 1000 }));
     store.add(entry({ path: '/new', timestamp: Date.now() }));
+    store.flushSync();
 
     const reloaded = new RequestLogStore(24, dir);
     const paths = reloaded.list().map((e) => e.path);

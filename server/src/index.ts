@@ -245,6 +245,8 @@ function main() {
     try {
       deployManager.stopSupervisor();
       deployManager.persistNow();
+      // Flush any buffered request-log lines so nothing is lost on shutdown.
+      logStore.flushSync();
     } catch (e: any) {
       console.error('[servix] shutdown cleanup failed:', e?.message);
     }

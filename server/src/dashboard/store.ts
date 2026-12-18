@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendFileSync, createWriteStream, type WriteStream } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 export interface RequestLogEntry {
@@ -26,6 +26,9 @@ export class RequestLogStore {
   private entries: RequestLogEntry[] = [];
   private retentionMs: number;
   private filePath: string | null;
+  private stream: WriteStream | null = null;
+  private pending: string[] = [];
+  private flushing = false;
 
   constructor(retentionHours: number = 24, stateDir?: string) {
     this.retentionMs = retentionHours * 60 * 60 * 1000;
@@ -63,10 +66,36 @@ export class RequestLogStore {
       if (!existsSync(dirname(this.filePath))) {
         mkdirSync(dirname(this.filePath), { recursive: true });
       }
-      appendFileSync(this.filePath, JSON.stringify(entry) + '\n', 'utf8');
+      // Buffer lines and flush with a single async write per tick, so request
+      // handling never blocks on a synchronous disk write.
+      this.pending.push(JSON.stringify(entry) + '\n');
+      if (!this.flushing) {
+        this.flushing = true;
+        queueMicrotask(() => this.flush());
+      }
     } catch {
       /* best-effort: never let logging break request handling */
     }
+  }
+
+  private flush(): void {
+    this.flushing = false;
+    if (this.pending.length === 0) return;
+    const batch = this.pending.join('');
+    this.pending = [];
+    if (!this.stream) {
+      this.stream = createWriteStream(this.filePath!, { flags: 'a' });
+      this.stream.on('error', () => { /* best-effort */ });
+    }
+    this.stream.write(batch, 'utf8');
+  }
+
+  /** Synchronously flush any buffered lines (used by tests and shutdown). */
+  flushSync(): void {
+    if (this.pending.length === 0) return;
+    const batch = this.pending.join('');
+    this.pending = [];
+    appendFileSync(this.filePath!, batch, 'utf8');
   }
 
   setRetention(hours: number): void {
