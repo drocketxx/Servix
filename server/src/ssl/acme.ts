@@ -2,6 +2,7 @@ import acmeClient from 'acme-client';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
+import cluster from 'node:cluster';
 import { CertificateStore } from './store.ts';
 import { CloudflareClient } from '../cloudflare/client.ts';
 import { createDns01Challenge, cleanupDns01Challenge } from '../cloudflare/dns.ts';
@@ -113,12 +114,10 @@ export class AcmeManager {
     // HTTP-01: serve the keyAuthorization at /.well-known/acme-challenge/<token>
     // (handled by the HTTP server — see http01Challenges map)
     http01Challenges.set(challenge.token, keyAuthorization);
-    // In cluster mode the token lives in the primary's map, but Let's Encrypt's
-    // challenge request can hit ANY worker (shared socket). Broadcast it so
-    // every worker can serve the challenge.
-    if (process.send) {
-      process.send({ type: 'servix:http01', action: 'set', token: challenge.token, value: keyAuthorization });
-    }
+    // In cluster mode the token is set in the primary's map, but Let's Encrypt's
+    // challenge request can hit ANY worker (shared socket). Fan it out so every
+    // worker can serve the challenge.
+    fanOutHttp01({ action: 'set', token: challenge.token, value: keyAuthorization });
 
     onStep?.('challenge');
     await client.verifyChallenge(authz, challenge);
@@ -130,9 +129,7 @@ export class AcmeManager {
     const cert = await client.getCertificate(finalized);
 
     http01Challenges.delete(challenge.token);
-    if (process.send) {
-      process.send({ type: 'servix:http01', action: 'delete', token: challenge.token });
-    }
+    fanOutHttp01({ action: 'delete', token: challenge.token });
 
     return { cert, key: key.toString('utf-8') };
   }
@@ -183,6 +180,23 @@ export class AcmeManager {
 
 // In-memory map of HTTP-01 challenge tokens -> key authorization
 export const http01Challenges = new Map<string, string>();
+
+/**
+ * Fan an HTTP-01 token set/delete out to every cluster worker (or up to the
+ * primary). The token is written to the process that runs `issue()` (the
+ * primary in cluster mode), but Let's Encrypt's validation request can land on
+ * any worker via the shared socket — so every worker must know the token.
+ */
+function fanOutHttp01(msg: { action: 'set' | 'delete'; token: string; value?: string }): void {
+  if (cluster.isWorker) {
+    process.send?.({ type: 'servix:http01', ...msg });
+    return;
+  }
+  // Primary: fan out to every worker.
+  for (const id in cluster.workers) {
+    cluster.workers[id]?.send({ type: 'servix:http01', ...msg });
+  }
+}
 
 function dns01TxtValue(keyAuthorization: string): string {
   const hash = createHash('sha256').update(keyAuthorization).digest();
