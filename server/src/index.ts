@@ -14,6 +14,7 @@ import { serveUi } from './wizard/ui.ts';
 import { broadcast, handleClusterMessage } from './wizard/events.ts';
 import { decryptSecret, isEncrypted, initSecrets, loadRuntimeSecrets } from './security/secrets.ts';
 import { isLoopback, normalizeIp, setTrustedProxies } from './security/trusted-proxy.ts';
+import { invalidateServerIndex } from './core/matcher.ts';
 import { WebhookHandler } from './webhook/handler.ts';
 import type { ServixConfig } from './config/types.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -172,6 +173,9 @@ function main() {
       currentConfig = newConfig;
       setTrustedProxies(newConfig.trusted_proxies);
       logStore.setRetention(newConfig.dashboard?.retention_hours ?? 24);
+      // Domains are added/removed by mutating the servers array in place, so
+      // drop the cached hostname index to avoid serving a stale domain list.
+      invalidateServerIndex();
       console.log('[servix] config reloaded');
       // Notify connected UI clients so they refresh their domain list + statuses
       broadcast({ type: 'reload' });

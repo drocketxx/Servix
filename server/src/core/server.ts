@@ -238,16 +238,18 @@ export interface RequestLogEntry {
   duration: number;
 }
 
-// Cache of pre-sorted locations per server config object. Using a WeakMap lets
-// the entries be garbage-collected when the config object is replaced (e.g. on
-// config reload), avoiding stale location lists.
-const locationCache = new WeakMap<ServerConfig, LocationConfig[]>();
+// Cache of pre-sorted locations keyed by the locations array identity. The
+// array is replaced (not mutated) whenever locations change (`server.locations
+// = next`), so keying on the array itself means the cache is rebuilt exactly
+// when the list changes and reused otherwise.
+const locationCache = new WeakMap<LocationConfig[], LocationConfig[]>();
 
 function sortedLocations(server: ServerConfig): LocationConfig[] {
-  let cached = locationCache.get(server);
+  const locations = server.locations ?? [];
+  let cached = locationCache.get(locations);
   if (!cached) {
-    cached = [...(server.locations ?? [])].sort((a, b) => b.path.length - a.path.length);
-    locationCache.set(server, cached);
+    cached = [...locations].sort((a, b) => b.path.length - a.path.length);
+    locationCache.set(locations, cached);
   }
   return cached;
 }
