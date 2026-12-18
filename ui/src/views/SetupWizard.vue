@@ -2,7 +2,7 @@
 import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Icon } from '@iconify/vue'
-import { getConfig, saveConfig, getToken, provisionDomain, deprovisionDomain, connectCloudflare, getCloudflareZoneStatus, getSslCertStatus, subscribeStatusStream, retryIssuance, listGithubAccounts, connectGithub, disconnectGithub, listApplications, getDeployStatus, generateWebhookSecret as generateWebhookSecretApi, getWebhookAddresses, listApiKeys, createApiKey, revokeApiKey, listAudit, exportConfig, importConfig, testPorkbunKeys, listPorkbunDomains, SECRET_MASK, type CloudflareProfile, type CloudflareZoneSsl, type CloudflareZoneStatus, type SslCertStatus, type WebhookAddresses, type ApiKeyInfo, type ApiKeyScope, type AuditEntry, type PorkbunDomain, type PorkbunDnsResult } from '../api'
+import { getConfig, saveConfig, getToken, isAuthenticated, provisionDomain, deprovisionDomain, connectCloudflare, getCloudflareZoneStatus, getSslCertStatus, subscribeStatusStream, retryIssuance, listGithubAccounts, connectGithub, disconnectGithub, listApplications, getDeployStatus, generateWebhookSecret as generateWebhookSecretApi, getWebhookAddresses, listApiKeys, createApiKey, revokeApiKey, listAudit, exportConfig, importConfig, testPorkbunKeys, listPorkbunDomains, SECRET_MASK, type CloudflareProfile, type CloudflareZoneSsl, type CloudflareZoneStatus, type SslCertStatus, type WebhookAddresses, type ApiKeyInfo, type ApiKeyScope, type AuditEntry, type PorkbunDomain, type PorkbunDnsResult } from '../api'
 import { useI18n } from 'vue-i18n'
 import { setLocale, type Locale } from '../i18n'
 import TopologyGraph from '../components/TopologyGraph.vue'
@@ -1055,7 +1055,10 @@ onMounted(async () => {
   document.addEventListener('visibilitychange', onVisibilityChange)
   startAutoRefresh()
   applyRouteTab()
-  if (!getToken()) {
+  // Restore the session from the HttpOnly cookie before deciding where to go.
+  // The in-memory `authenticated` flag resets on reload, so without this a
+  // valid session was dropped and the user bounced back to /login every time.
+  if (!getToken() && !(await isAuthenticated())) {
     router.push('/login')
     return
   }
