@@ -241,6 +241,11 @@ function main() {
     return false;
   };
 
+  // Throttled realtime request feed for the dashboard: broadcast a `request`
+  // event at most once per second so connected clients can update their stats
+  // live without being flooded on every single request.
+  let lastRequestBroadcast = 0;
+
   const proxyServer = createServixServer({
     config: currentConfig,
     getConfig: () => currentConfig,
@@ -248,6 +253,11 @@ function main() {
       logger.access(`${entry.method} ${entry.path} ${entry.status} ${entry.host} ${entry.ip} ${entry.duration}ms`);
       if (isPrimary) {
         logStore.add(entry);
+        const now = Date.now();
+        if (now - lastRequestBroadcast >= 1000) {
+          lastRequestBroadcast = now;
+          broadcast({ type: 'request' });
+        }
       } else {
         // Workers forward entries to the primary, which owns the single
         // request-log store and flushes it to disk (avoids interleaved writes).

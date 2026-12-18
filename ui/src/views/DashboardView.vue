@@ -2,7 +2,7 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { Icon } from '@iconify/vue'
-import { getLogsPage, exportLogsCsv, getToken, type LogEntry } from '../api'
+import { getLogsPage, exportLogsCsv, getToken, getMetrics, subscribeStatusStream, type LogEntry, type MetricsResponse } from '../api'
 import Sidebar from '../components/Sidebar.vue'
 
 const router = useRouter()
@@ -16,7 +16,9 @@ const pageSize = ref(50)
 const offset = ref(0)
 const exporting = ref(false)
 const loadError = ref('')
+const metrics = ref<MetricsResponse | null>(null)
 let timer: any = null
+let unsubStream: (() => void) | null = null
 
 const page = computed(() => Math.floor(offset.value / pageSize.value) + 1)
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
@@ -82,19 +84,38 @@ async function downloadCsv() {
   }
 }
 
+async function loadMetrics() {
+  try {
+    metrics.value = await getMetrics()
+  } catch {
+    /* metrics are best-effort */
+  }
+}
+
 onMounted(() => {
   if (!getToken()) {
     router.push('/login')
     return
   }
   refresh()
+  void loadMetrics()
+  // Realtime: refresh the log + metrics when the server reports a new request
+  // (throttled to ~1/sec server-side), instead of polling every 2s.
+  unsubStream = subscribeStatusStream((event) => {
+    if (event.type === 'request') {
+      if (autoRefresh.value) refresh()
+      void loadMetrics()
+    }
+  })
   timer = setInterval(() => {
     if (autoRefresh.value) refresh()
-  }, 2000)
+    void loadMetrics()
+  }, 5000)
 })
 
 onUnmounted(() => {
   if (timer) clearInterval(timer)
+  if (unsubStream) unsubStream()
 })
 
 const stats = computed(() => {
@@ -171,10 +192,31 @@ function methodColor(method: string): string {
             <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
               <div class="rounded-xl border border-border/70 bg-card/60 p-3 sm:p-4">
                 <div class="flex items-center gap-2 text-muted">
+                  <Icon icon="mdi:speedometer" class="h-4 w-4 shrink-0" />
+                  <span class="text-xs font-medium uppercase tracking-wide">Req / sec</span>
+                </div>
+                <p class="mt-2 text-2xl font-bold tabular-nums text-cyan">{{ metrics?.requests?.perSecond ?? 0 }}</p>
+              </div>
+              <div class="rounded-xl border border-border/70 bg-card/60 p-3 sm:p-4">
+                <div class="flex items-center gap-2 text-muted">
+                  <Icon icon="mdi:chart-timeline-variant" class="h-4 w-4 shrink-0" />
+                  <span class="text-xs font-medium uppercase tracking-wide">Req / min</span>
+                </div>
+                <p class="mt-2 text-2xl font-bold tabular-nums text-cyan">{{ metrics?.requests?.perMinute ?? 0 }}</p>
+              </div>
+              <div class="rounded-xl border border-border/70 bg-card/60 p-3 sm:p-4">
+                <div class="flex items-center gap-2 text-muted">
                   <Icon icon="mdi:chart-line" class="h-4 w-4 shrink-0" />
                   <span class="text-xs font-medium uppercase tracking-wide">Total</span>
                 </div>
                 <p class="mt-2 text-2xl font-bold tabular-nums text-white">{{ stats.total }}</p>
+              </div>
+              <div class="rounded-xl border border-border/70 bg-card/60 p-3 sm:p-4">
+                <div class="flex items-center gap-2 text-muted">
+                  <Icon icon="mdi:alert-circle-outline" class="h-4 w-4 shrink-0" />
+                  <span class="text-xs font-medium uppercase tracking-wide">Error rate</span>
+                </div>
+                <p class="mt-2 text-2xl font-bold tabular-nums" :class="(metrics?.requests?.errorRate ?? 0) > 0 ? 'text-red-400' : 'text-white'">{{ metrics?.requests?.errorRate ?? 0 }}%</p>
               </div>
               <div class="rounded-xl border border-border/70 bg-card/60 p-3 sm:p-4">
                 <div class="flex items-center gap-2 text-muted">
@@ -196,6 +238,13 @@ function methodColor(method: string): string {
                   <span class="text-xs font-medium uppercase tracking-wide">Avg (ms)</span>
                 </div>
                 <p class="mt-2 text-2xl font-bold tabular-nums text-white">{{ stats.avg }}</p>
+              </div>
+              <div class="rounded-xl border border-border/70 bg-card/60 p-3 sm:p-4">
+                <div class="flex items-center gap-2 text-muted">
+                  <Icon icon="mdi:clock-outline" class="h-4 w-4 shrink-0" />
+                  <span class="text-xs font-medium uppercase tracking-wide">Req / hour</span>
+                </div>
+                <p class="mt-2 text-2xl font-bold tabular-nums text-white">{{ metrics?.requests?.perHour ?? 0 }}</p>
               </div>
             </div>
           </section>

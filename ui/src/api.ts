@@ -643,6 +643,32 @@ export async function getSystemInfo(): Promise<SystemInfo> {
   return data
 }
 
+// --- Metrics ---
+export interface RequestMetrics {
+  total: number
+  errors5xx: number
+  errors4xx: number
+  errorRate: number
+  perSecond: number
+  perMinute: number
+  perHour: number
+  statusCounts: Record<string, number>
+}
+
+export interface MetricsResponse {
+  uptimeSeconds: number
+  memory: Record<string, number>
+  domains: number
+  applications: number
+  containers: { total: number; running: number; error: number }
+  requests: RequestMetrics
+}
+
+export async function getMetrics(): Promise<MetricsResponse> {
+  const { data } = await api.get('/metrics')
+  return data
+}
+
 // --- Deploy ---
 export type ContainerStatus =
   | 'building'
@@ -777,6 +803,7 @@ export type StatusStreamEvent =
   | { type: 'deploy'; data?: { appId?: string; state?: unknown } }
   | { type: 'build-log'; data?: { appId?: string; chunk?: string } }
   | { type: 'build-done'; data?: { appId?: string; ok?: boolean } }
+  | { type: 'request' }
 
 /**
  * Subscribe to realtime status updates via Server-Sent Events.

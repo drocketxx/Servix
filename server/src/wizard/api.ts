@@ -454,6 +454,21 @@ export function createWizardApp(state: WizardState) {
     const total = logs.length;
     const errors = logs.filter((l) => l.status >= 500).length;
     const clientErrors = logs.filter((l) => l.status >= 400 && l.status < 500).length;
+
+    // Time-based rates from the recent request log (entries are timestamp-ordered).
+    const now = Date.now();
+    const lastSecond = logs.filter((l) => l.timestamp >= now - 1000).length;
+    const lastMinute = logs.filter((l) => l.timestamp >= now - 60_000).length;
+    const lastHour = logs.filter((l) => l.timestamp >= now - 3600_000).length;
+
+    // Status-code distribution over the last minute.
+    const statusCounts: Record<string, number> = {};
+    for (const l of logs) {
+      if (l.timestamp < now - 60_000) continue;
+      const bucket = `${Math.floor(l.status / 100)}xx`;
+      statusCounts[bucket] = (statusCounts[bucket] ?? 0) + 1;
+    }
+
     res.json({
       uptimeSeconds: Math.round(process.uptime()),
       memory: process.memoryUsage(),
@@ -469,6 +484,10 @@ export function createWizardApp(state: WizardState) {
         errors5xx: errors,
         errors4xx: clientErrors,
         errorRate: total > 0 ? Number(((errors / total) * 100).toFixed(2)) : 0,
+        perSecond: lastSecond,
+        perMinute: lastMinute,
+        perHour: lastHour,
+        statusCounts,
       },
     });
   });

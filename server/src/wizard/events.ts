@@ -11,7 +11,7 @@ import cluster from 'node:cluster';
  * event to their locally-connected SSE clients. This keeps all dashboard
  * clients in sync regardless of which worker they are connected to.
  */
-export type StatusEventType = 'reload' | 'heartbeat' | 'status' | 'deploy' | 'build-log' | 'build-done';
+export type StatusEventType = 'reload' | 'heartbeat' | 'status' | 'deploy' | 'build-log' | 'build-done' | 'request';
 
 export interface StatusEvent {
   type: StatusEventType;
