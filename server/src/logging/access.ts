@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, createWriteStream, type WriteStream } from 'node:fs';
+import { existsSync, mkdirSync, createWriteStream, statSync, renameSync, type WriteStream } from 'node:fs';
 import { join } from 'node:path';
 
 /**
@@ -9,15 +9,20 @@ import { join } from 'node:path';
  * reason Servix was far slower than nginx). This logger buffers lines in memory
  * and flushes them with a single async write, so request handling never waits
  * on disk I/O.
+ *
+ * Log files are rotated when they exceed `MAX_LOG_BYTES` so they never grow
+ * unbounded (a giant access.log made every append slower over time).
  */
 export class Logger {
   private logDir: string;
   private streams = new Map<string, WriteStream>();
   private buffers = new Map<string, string[]>();
   private flushing = new Map<string, boolean>();
+  private maxBytes: number;
 
-  constructor(logDir: string = 'logs') {
+  constructor(logDir: string = 'logs', maxBytes: number = 50 * 1024 * 1024) {
     this.logDir = logDir;
+    this.maxBytes = maxBytes;
     if (!existsSync(logDir)) {
       mkdirSync(logDir, { recursive: true });
     }
@@ -31,6 +36,22 @@ export class Logger {
       this.streams.set(file, s);
     }
     return s;
+  }
+
+  private rotateIfNeeded(file: string): void {
+    try {
+      const size = statSync(file).size;
+      if (size < this.maxBytes) return;
+      // Close the current stream and rename the file to a timestamped backup.
+      const old = this.streams.get(file);
+      if (old) {
+        old.end();
+        this.streams.delete(file);
+      }
+      renameSync(file, `${file}.${Date.now()}`);
+    } catch {
+      /* best-effort: never let rotation break logging */
+    }
   }
 
   private write(file: string, line: string): void {
@@ -50,6 +71,7 @@ export class Logger {
     this.buffers.set(file, []);
     this.flushing.set(file, false);
     if (buf.length === 0) return;
+    this.rotateIfNeeded(file);
     // A single async write for the whole batch.
     this.stream(file).write(buf.join(''), 'utf8');
   }

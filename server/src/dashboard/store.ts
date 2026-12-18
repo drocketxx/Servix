@@ -34,6 +34,24 @@ export class RequestLogStore {
     this.retentionMs = retentionHours * 60 * 60 * 1000;
     this.filePath = stateDir ? join(stateDir, LOG_FILE) : null;
     this.load();
+    this.startPeriodicRewrite();
+  }
+
+  /**
+   * Periodically rewrite the JSONL file so expired entries are actually dropped
+   * from disk (not just memory). Without this the file grows unbounded because
+   * `rewrite()` was only called on retention change / clear.
+   */
+  private startPeriodicRewrite(): void {
+    if (!this.filePath) return;
+    const interval = setInterval(() => {
+      if (this.entries.length === 0) return;
+      const cutoff = Date.now() - this.retentionMs;
+      if (this.entries[0].timestamp < cutoff) {
+        this.rewrite();
+      }
+    }, 60 * 60 * 1000); // hourly
+    interval.unref?.();
   }
 
   private load(): void {
